@@ -560,8 +560,10 @@ def main():
     ap.add_argument("--dc", choices=("on", "off"), default=None,
                     help="with --c5: the C5's DC correction for this sweep (default: leave as is); "
                          "an A/B is two runs, the attenuator reset between them")
-    ap.add_argument("--lanes", default="4x4top")
-    ap.add_argument("--clk", type=int, default=9)
+    # The receiver's current wiring (board xiao7x7 run as 6x6). clk must be a
+    # multiple of 3 on the C5; 15 is the fastest the FX2 carries without loss.
+    ap.add_argument("--lanes", default="6x6")
+    ap.add_argument("--clk", type=int, default=15)
     ap.add_argument("--mhz", type=int, default=5880,
                     help="channel label in MHz (default 5880 = R7, the bench channel; the C5 must already be there)")
     ap.add_argument("--seconds", type=float, default=3.0, help="recording length per step")
