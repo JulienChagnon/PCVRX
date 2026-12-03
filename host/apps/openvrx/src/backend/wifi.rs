@@ -1090,6 +1090,60 @@ mod tests {
         }
     }
 
+    /// Front-end stages one by one at 40 MS/s, s per s of signal (cargo
+    /// test --release -p openvrx -- --ignored --nocapture front_stage_costs).
+    #[test]
+    #[ignore]
+    fn front_stage_costs() {
+        let fs = 40e6;
+        let n = 65_536; // samples per bank
+        let banks = 610; // ~1 s
+        let mut rng = 1u64;
+        let mut r = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as i32 % 600 - 300) as i16
+        };
+        let words: Vec<(i16, i16)> = (0..n).map(|_| (r(), r())).collect();
+        let wb: Vec<(i16, i16)> = (0..n).map(|_| (r(), r())).collect();
+        let data = openvrx_hw::wsdr::pack_words(&words, &wb);
+        let flags = openvrx_hw::wsdr::FLAG_TWO_PATHS;
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let mut lv = LevelMeter::default();
+        let mut dc = [Dc::default(), Dc::default()];
+        let mut comb = TwoPath::new(fs, TwoPathConfig::default());
+        let mut shift = Shift::default();
+        let mut out = Vec::new();
+        let mut t = [0f64; 6];
+        for _ in 0..banks {
+            let mut c = std::time::Instant::now();
+            let mut lap = |k: usize, t: &mut [f64; 6]| {
+                t[k] += c.elapsed().as_secs_f64();
+                c = std::time::Instant::now();
+            };
+            unpack_bank(&data, flags, &mut a, &mut b);
+            lap(0, &mut t);
+            lv.add(30.0, &a, &b);
+            lap(1, &mut t);
+            dc[0].run(&mut a, fs);
+            dc[1].run(&mut b, fs);
+            lap(2, &mut t);
+            let _copy = (a.to_vec(), b.to_vec());
+            lap(3, &mut t);
+            comb.process(&a, &b, &mut out);
+            lap(4, &mut t);
+            shift.run(&mut out, 0.25 * fs, fs);
+            lap(5, &mut t);
+        }
+        let secs = (banks * n) as f64 / fs;
+        let names = ["unpack", "level meter", "DC", "rec copy", "combine", "shift"];
+        for (k, name) in names.iter().enumerate() {
+            eprintln!("{name:12} {:.3} s/s", t[k] / secs);
+        }
+        eprintln!("{:12} {:.3} s/s", "total", t.iter().sum::<f64>() / secs);
+    }
+
     /// What the recorder gets while recording: both antennas of every bank
     /// in one message, back to back in the stream, each antenna's gain
     /// stated before its first block, at a level that fills 8 bits.

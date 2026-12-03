@@ -59,10 +59,38 @@ pub struct Shift {
     phase: Complex32,
     f_hz: f64,
     step: Complex32,
+    /// Sample index mod 4 on the fs/4 path.
+    quarter: usize,
 }
 
 impl Shift {
     pub fn run(&mut self, x: &mut [Complex32], f_hz: f64, fs: f64) {
+        if f_hz == 0.25 * fs {
+            // The adapter's own offset: a shift by -fs/4 is (-j)^n, signs
+            // and swaps only, no complex multiply per sample.
+            let turn = |z: Complex32, q: usize| match q & 3 {
+                0 => z,
+                1 => Complex32::new(z.im, -z.re),
+                2 => Complex32::new(-z.re, -z.im),
+                _ => Complex32::new(-z.im, z.re),
+            };
+            // Up to the next multiple of 4, whole groups, then the rest.
+            let head = ((4 - self.quarter) & 3).min(x.len());
+            for (i, z) in x[..head].iter_mut().enumerate() {
+                *z = turn(*z, self.quarter + i);
+            }
+            let body = (x.len() - head) / 4 * 4;
+            for g in x[head..head + body].chunks_exact_mut(4) {
+                g[1] = Complex32::new(g[1].im, -g[1].re);
+                g[2] = Complex32::new(-g[2].re, -g[2].im);
+                g[3] = Complex32::new(-g[3].im, g[3].re);
+            }
+            for (i, z) in x[head + body..].iter_mut().enumerate() {
+                *z = turn(*z, i);
+            }
+            self.quarter = (self.quarter + x.len()) & 3;
+            return;
+        }
         if self.phase.norm_sqr() == 0.0 {
             self.phase = Complex32::new(1.0, 0.0);
         }
@@ -157,6 +185,8 @@ pub struct TwoPath {
     /// Input history, `2 k` samples, then the call's chunk.
     xa: Vec<Complex32>,
     xb: Vec<Complex32>,
+    /// B at A's instants for the segment in hand (scratch).
+    yb: Vec<Complex32>,
     // Skew applied: B delayed by skew_int + taps' fraction.
     skew: f32,
     skew_int: isize,
@@ -218,6 +248,7 @@ impl TwoPath {
             k,
             xa: vec![Complex32::new(0.0, 0.0); 2 * k],
             xb: vec![Complex32::new(0.0, 0.0); 2 * k],
+            yb: Vec::new(),
             skew: 0.0,
             skew_int: 0,
             taps: interp_taps(0.0),
@@ -323,53 +354,83 @@ impl TwoPath {
     }
 
     /// Outputs for buffer positions p0..p0+m (each the instant p - k).
+    ///
+    /// Three passes (aligned B, then the block's sums, then the weighted
+    /// sum), each a plain loop the compiler vectorises; the sums run in
+    /// `LANES` independent accumulators for the same reason (one fused loop
+    /// with running float totals does not vectorise).
     fn run_segment(&mut self, p0: usize, m: usize, out: &mut Vec<Complex32>) {
+        const LANES: usize = 8;
         let k = self.k;
-        let (xa, xb) = (&self.xa, &self.xb);
         let fill = self.fill as f32;
         let wa0 = self.wa + self.wa_step * fill;
         let wb0 = self.wb + self.wb_step * fill;
         let (das, dbs) = (self.wa_step, self.wb_step);
-        let (mut p2a, mut p4a, mut p2b, mut p4b, mut cr, mut ci) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
-        // Taps reversed, to run forwards over B's window mb-4 ..= mb+3.
-        let mut rt = self.taps;
-        rt.reverse();
-        let a_run = &xa[p0 - k..p0 - k + m];
+        let a_run = &self.xa[p0 - k..p0 - k + m];
         let b0 = (p0 as isize - k as isize - self.skew_int) as usize;
-        for j in 0..m {
-            let x = a_run[j];
-            let mb = b0 + j;
-            let y = if self.frac {
-                let win: &[Complex32; TAPS] = xb[mb - 4..mb + 4].try_into().expect("window");
-                let (mut re, mut im) = (0f32, 0f32);
-                for q in 0..TAPS {
-                    re += win[q].re * rt[q];
-                    im += win[q].im * rt[q];
+
+        // 1. B at A's instants: y[j] = sum_q xb[b0 + j - 4 + q] rt[q], with
+        // the taps reversed (rt[q] = taps[7 - q]).
+        let yb = &mut self.yb;
+        yb.clear();
+        if self.frac {
+            yb.resize(m, Complex32::new(0.0, 0.0));
+            for q in 0..TAPS {
+                let tq = self.taps[TAPS - 1 - q];
+                let src = &self.xb[b0 - 4 + q..b0 - 4 + q + m];
+                for (y, s) in yb.iter_mut().zip(src) {
+                    y.re += s.re * tq;
+                    y.im += s.im * tq;
                 }
-                Complex32::new(re, im)
-            } else {
-                xb[mb]
-            };
+            }
+        } else {
+            yb.extend_from_slice(&self.xb[b0..b0 + m]);
+        }
+
+        // 2. The block's sums.
+        let mut acc = [[0f32; LANES]; 6];
+        let whole = m / LANES * LANES;
+        for (ca, cb) in a_run[..whole].chunks_exact(LANES).zip(yb[..whole].chunks_exact(LANES)) {
+            for l in 0..LANES {
+                let (x, y) = (ca[l], cb[l]);
+                let pa = x.re * x.re + x.im * x.im;
+                let pb = y.re * y.re + y.im * y.im;
+                acc[0][l] += pa;
+                acc[1][l] += pa * pa;
+                acc[2][l] += pb;
+                acc[3][l] += pb * pb;
+                // a conj(b)
+                acc[4][l] += x.re * y.re + x.im * y.im;
+                acc[5][l] += x.im * y.re - x.re * y.im;
+            }
+        }
+        for (x, y) in a_run[whole..].iter().zip(&yb[whole..]) {
             let pa = x.norm_sqr();
             let pb = y.norm_sqr();
-            p2a += pa;
-            p4a += pa * pa;
-            p2b += pb;
-            p4b += pb * pb;
-            // a conj(b)
-            cr += x.re * y.re + x.im * y.im;
-            ci += x.im * y.re - x.re * y.im;
+            acc[0][0] += pa;
+            acc[1][0] += pa * pa;
+            acc[2][0] += pb;
+            acc[3][0] += pb * pb;
+            acc[4][0] += x.re * y.re + x.im * y.im;
+            acc[5][0] += x.im * y.re - x.re * y.im;
+        }
+        let sum = |r: &[f32; LANES]| r.iter().map(|&v| v as f64).sum::<f64>();
+        self.s2[0] += sum(&acc[0]);
+        self.s4[0] += sum(&acc[1]);
+        self.s2[1] += sum(&acc[2]);
+        self.s4[1] += sum(&acc[3]);
+        self.sc.0 += sum(&acc[4]);
+        self.sc.1 += sum(&acc[5]);
+
+        // 3. Weighted sum, the weights moving in a straight line.
+        let base = out.len();
+        out.resize(base + m, Complex32::new(0.0, 0.0));
+        for (j, (o, (x, y))) in out[base..].iter_mut().zip(a_run.iter().zip(yb.iter())).enumerate() {
             let jf = j as f32;
             let wa = wa0 + das * jf;
             let wb = wb0 + dbs * jf;
-            out.push(wa * x + wb * y);
+            *o = wa * x + wb * y;
         }
-        self.s2[0] += p2a as f64;
-        self.s4[0] += p4a as f64;
-        self.s2[1] += p2b as f64;
-        self.s4[1] += p4b as f64;
-        self.sc.0 += cr as f64;
-        self.sc.1 += ci as f64;
     }
 
     /// One window of the skew search, ending the correlation at buffer
@@ -580,6 +641,43 @@ mod tests {
         eprintln!("dead B: w {:?} SNR A {snr_a:.2} combined {snr_c:.2}", st.weight);
         assert!(st.weight[1] < 0.2, "{:?}", st.weight);
         assert!(snr_c > snr_a - 0.5, "combined {snr_c:.2} vs A {snr_a:.2}");
+    }
+
+    #[test]
+    fn quarter_shift_matches_the_exact_rotation_across_calls() {
+        let fs = 40e6;
+        let x: Vec<Complex32> = (0..1001).map(|n| Complex32::new((n as f32 * 0.37).sin(), (n as f32 * 0.11).cos())).collect();
+        let mut y = x.clone();
+        let mut s = Shift::default();
+        let mut at = 0;
+        for len in [3, 1, 7, 64, 2, 500, 424] {
+            s.run(&mut y[at..at + len], 0.25 * fs, fs);
+            at += len;
+        }
+        for (n, (a, b)) in x.iter().zip(&y).enumerate() {
+            let w = -std::f64::consts::TAU * 0.25 * n as f64;
+            let want = *a * Complex32::new(w.cos() as f32, w.sin() as f32);
+            assert!((want - b).norm() < 1e-5, "n {n}: {want} vs {b}");
+        }
+    }
+
+    /// Cost per second of 40 MS/s signal (cargo test --release -- --ignored
+    /// --nocapture twopath_speed).
+    #[test]
+    #[ignore]
+    fn twopath_speed() {
+        let fs = 40e6;
+        let n = 4_000_000;
+        let [a, b, _] = two_antennas(fs, n, 2.5, 0.63, 6.0);
+        let mut t = TwoPath::new(fs, TwoPathConfig::default());
+        let mut out = Vec::new();
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            for (ca, cb) in a.chunks(16384).zip(b.chunks(16384)) {
+                t.process(ca, cb, &mut out);
+            }
+        }
+        eprintln!("{:.3} s per s of signal", t0.elapsed().as_secs_f64() / (10.0 * n as f64 / fs));
     }
 
     #[test]
