@@ -59,6 +59,7 @@
 //! REC is any file of a recording (`NAME.openvrx.json`, `NAME.rx0.bin`) or its base path.
 //! A Wi-Fi adapter recording (two antennas as receivers 0 and 1) is decoded with the antennas
 //! combined as in the live app (`feed.rs`); the other commands read receiver 0.
+//! OPENVRX_ANTENNA=a or b decodes one antenna of such a recording alone (diversity comparisons).
 
 use openvrx_core::{Frame, LanePreset, LineRecord};
 use openvrx_dsp::{RxDsp, RxDspConfig, RxStats};

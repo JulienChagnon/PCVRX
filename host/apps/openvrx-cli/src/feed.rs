@@ -208,9 +208,19 @@ impl Adapter {
             self.iq[k].clear();
             rec::decode(&self.bytes[k][..got], self.gain[k], &mut self.iq[k]);
         }
-        match self.comb.as_mut() {
-            Some(c) => c.process(&self.iq[0], &self.iq[1], &mut self.out),
-            None => {
+        // OPENVRX_ANTENNA=a|b: one antenna alone (diversity comparisons).
+        let pick = match std::env::var("OPENVRX_ANTENNA").as_deref() {
+            Ok("a") => Some(0),
+            Ok("b") if n == 2 => Some(1),
+            _ => None,
+        };
+        match (pick, self.comb.as_mut()) {
+            (Some(k), _) => {
+                self.out.clear();
+                self.out.extend_from_slice(&self.iq[k]);
+            }
+            (None, Some(c)) => c.process(&self.iq[0], &self.iq[1], &mut self.out),
+            (None, None) => {
                 self.out.clear();
                 self.out.extend_from_slice(&self.iq[0]);
             }
