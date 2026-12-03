@@ -413,12 +413,6 @@ impl OpenvrxApp {
                 }
                 v.pending_ns = v.pending_ns.max(info.newest_line_ns);
                 self.scheduler.on_update(&info, now);
-                // A finished field is uploaded and presented alone: the next
-                // field's rows (held back by the exchange) wait for the next
-                // poll, so they cannot overwrite the top of this field first.
-                if info.fields_completed > 0 {
-                    break;
-                }
             }
         }
     }
