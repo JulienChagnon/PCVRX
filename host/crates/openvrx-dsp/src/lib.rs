@@ -46,6 +46,7 @@ pub mod spectrum;
 pub mod sync;
 #[cfg(any(test, feature = "testsig"))]
 pub mod testsig;
+pub mod twopath;
 pub mod unpack;
 pub mod vmath;
 

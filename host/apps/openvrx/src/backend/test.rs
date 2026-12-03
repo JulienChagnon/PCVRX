@@ -76,7 +76,7 @@ pub fn run(ctx: BackendContext) {
                 MessageLevel::Info,
                 format!("rx{rx}: the test backend has no sampling phase to calibrate"),
             ),
-            AppCommand::SetVideo(_) => {}
+            AppCommand::SetVideo(_) | AppCommand::SetSource(_) => {}
             AppCommand::StartRecording { .. } => ctx.message(
                 MessageLevel::Warning,
                 "recording needs the live backend: test patterns have no raw I/Q",

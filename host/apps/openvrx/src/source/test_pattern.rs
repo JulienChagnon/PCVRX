@@ -587,6 +587,8 @@ fn run(
                 power_db: 20.0 + c,
                 gain: 64,
                 gain_on_c5: false,
+                gain_text: String::new(),
+                note: String::new(),
                 sync_locked: c > 6.0,
                 freq_mhz: freq,
                 sample_rate_hz: config.sample_rate_hz,

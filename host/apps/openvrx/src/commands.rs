@@ -7,7 +7,7 @@
 //! start (and whenever something changes) the app pushes the full state
 //! for each receiver; a backend can treat every command as idempotent.
 
-use crate::settings::{AppSettings, ReceiverSettings, VideoSettings, ViewSource};
+use crate::settings::{AppSettings, ReceiverSettings, SourceSettings, VideoSettings, ViewSource};
 use crate::source::FrameSource;
 use openvrx_core::RxId;
 use std::path::PathBuf;
@@ -19,6 +19,10 @@ pub enum AppCommand {
     /// `ViewFailed`. Replaces any previous source of that slot.
     OpenView { view: usize, source: ViewSource },
     CloseView { view: usize },
+    /// Signal source (FX2 + C5 or the Wi-Fi adapter) and its settings.
+    /// A change of hardware closes the running receivers; the views that
+    /// follow (OpenView) open the new ones.
+    SetSource(SourceSettings),
     /// Full state of one receiver (tune, gain, lanes, divider, enable).
     ConfigureReceiver { rx: RxId, config: ReceiverSettings },
     /// Run the sampling-phase probe and slip until clean.
@@ -112,7 +116,8 @@ pub struct BackendStatus {
 /// Commands that bring a backend to the state described by `settings`
 /// for the first `views` view slots.
 pub fn full_state(settings: &AppSettings, views: usize) -> Vec<AppCommand> {
-    let mut out = Vec::new();
+    // The source first: the views below open its hardware.
+    let mut out = vec![AppCommand::SetSource(settings.source.clone())];
     for (k, r) in settings.receivers.iter().enumerate() {
         out.push(AppCommand::ConfigureReceiver {
             rx: k as RxId,
@@ -138,6 +143,12 @@ pub fn diff(
     views: usize,
 ) -> Vec<AppCommand> {
     let mut out = Vec::new();
+    // New hardware: every open view reopens on it (after the receivers'
+    // settings, which the new hardware starts from).
+    let reopen = old.source.reopen_needed(&new.source);
+    if old.source != new.source {
+        out.push(AppCommand::SetSource(new.source.clone()));
+    }
     for (k, r) in new.receivers.iter().enumerate() {
         if old.receivers.get(k) != Some(r) {
             out.push(AppCommand::ConfigureReceiver {
@@ -152,7 +163,7 @@ pub fn diff(
     for v in 0..views.max(old_views) {
         let was_open = v < old_views;
         let is_open = v < views;
-        let changed = old.views.get(v) != new.views.get(v);
+        let changed = old.views.get(v) != new.views.get(v) || reopen;
         if is_open && (!was_open || changed) {
             out.push(AppCommand::OpenView {
                 view: v,
@@ -207,6 +218,34 @@ mod tests {
         let mut c = a.clone();
         c.video.preset = VideoPreset::Quality;
         assert!(matches!(diff(&a, &c, 1, 1)[..], [AppCommand::SetVideo(_)]));
+    }
+
+    #[test]
+    fn source_change_reopens_views_and_live_changes_do_not() {
+        use crate::settings::{SignalSource, WifiDiversity};
+        let a = AppSettings::default();
+        assert!(matches!(full_state(&a, 1)[0], AppCommand::SetSource(_)));
+
+        let mut wifi = a.clone();
+        wifi.source.kind = SignalSource::WifiAdapter;
+        let cmds = diff(&a, &wifi, 2, 2);
+        assert!(matches!(cmds[0], AppCommand::SetSource(_)));
+        let opened = cmds.iter().filter(|c| matches!(c, AppCommand::OpenView { .. })).count();
+        assert_eq!(opened, 2);
+
+        // Antennas and gain apply to the running bridge; the rate restarts it.
+        let mut live = wifi.clone();
+        live.source.wifi.diversity = WifiDiversity::PathB;
+        live.source.wifi.gain_db = Some(30.0);
+        assert!(matches!(diff(&wifi, &live, 2, 2)[..], [AppCommand::SetSource(_)]));
+        let mut rate = wifi.clone();
+        rate.source.wifi.rate_msps = 20;
+        assert_eq!(diff(&wifi, &rate, 2, 2).len(), 3);
+
+        // Wi-Fi settings changed while the FX2 is the source: nothing reopens.
+        let mut idle = a.clone();
+        idle.source.wifi.rate_msps = 20;
+        assert!(matches!(diff(&a, &idle, 2, 2)[..], [AppCommand::SetSource(_)]));
     }
 
     #[test]

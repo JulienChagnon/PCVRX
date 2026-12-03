@@ -21,8 +21,10 @@
 use super::BackendContext;
 use super::video_rec::{video_path, VideoRecorder, VideoTap};
 use crate::commands::{AppCommand, BackendEvent, MessageLevel, RecordingStatus, VideoRecordingStatus};
+use super::wifi::{self, WifiRadio};
 use crate::settings::{
-    ControlMode, DiversityMode, GainMode, ReceiverSettings, VideoSettings, ViewSource, DEFAULT_GAIN,
+    ControlMode, DiversityMode, GainMode, ReceiverSettings, SignalSource, SourceSettings, VideoSettings, ViewSource,
+    DEFAULT_GAIN,
 };
 use crate::source::{
     ExchangeSource, FrameExchange, FrameProducer, LockState, RowUpdate, RxStatus, SourceStatus,
@@ -65,7 +67,7 @@ const REC_QUEUE: usize = 1024;
 /// Minimum agreement for pairing a C5 with an FX2 by self-test pattern.
 const PAIR_MIN_MATCH: f32 = 0.9;
 /// Status refresh period.
-const STATUS_NS: u64 = 100_000_000;
+pub(super) const STATUS_NS: u64 = 100_000_000;
 
 // ---------------------------------------------------------------------
 // Pure helpers
@@ -187,6 +189,8 @@ pub fn rx_status(
         power_db: stats.map_or(f32::NAN, |s| s.power_db),
         gain: gain.min(255) as u8,
         gain_on_c5: r.control == ControlMode::Fx2Only || gain_on_c5(r),
+        gain_text: String::new(),
+        note: String::new(),
         sync_locked: stats.is_some_and(|s| s.lock == openvrx_dsp::LockState::Locked),
         // 0 = unknown: in FX2-only mode the C5 keeps its saved channel.
         freq_mhz: match r.control {
@@ -230,17 +234,21 @@ pub fn level_warning(rx: RxId, r: &ReceiverSettings, clip_pct: f32, i_rms: f32, 
 // DSP threads
 // ---------------------------------------------------------------------
 
-enum DspCmd {
+pub(super) enum DspCmd {
     Config(Box<RxDspConfig>),
     Event(RxEvent),
 }
 
 /// Where a receiver's lines go: (view, sender, receivers of the view).
-type Routes = Mutex<Vec<(usize, crossbeam_channel::Sender<LineRecord>, Vec<RxId>)>>;
+pub(super) type Routes =Mutex<Vec<(usize, crossbeam_channel::Sender<LineRecord>, Vec<RxId>)>>;
 
 /// What the recorder thread writes, in arrival order.
-enum RecMsg {
+pub(super) enum RecMsg {
     Block(RawBlock),
+    /// Blocks of several receivers that must be written or dropped
+    /// together (the Wi-Fi adapter's two antennas), with the events that
+    /// go before them.
+    Blocks(Vec<Event>, Vec<RawBlock>),
     /// FX2 FIFO full since its last status block: samples dropped at
     /// the pins, which leave no position jump in the stream. `byte` is a
     /// stream position.
@@ -256,22 +264,22 @@ enum RecMsg {
 /// Recorder input shared by all DSP threads (blocks) and the backend
 /// thread (FIFO-full reports).
 #[derive(Default)]
-struct RecTap {
-    tx: Mutex<Option<SyncSender<RecMsg>>>,
-    dropped: AtomicU64,
+pub(super) struct RecTap {
+    pub(super) tx: Mutex<Option<SyncSender<RecMsg>>>,
+    pub(super) dropped: AtomicU64,
 }
 
 #[derive(Default)]
-struct DspShared {
-    stats: Mutex<Option<RxStats>>,
-    lines_dropped: AtomicU64,
+pub(super) struct DspShared {
+    pub(super) stats: Mutex<Option<RxStats>>,
+    pub(super) lines_dropped: AtomicU64,
 }
 
-struct DspThread {
-    cmd: Sender<DspCmd>,
-    shared: Arc<DspShared>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+pub(super) struct DspThread {
+    pub(super) cmd: Sender<DspCmd>,
+    pub(super) shared: Arc<DspShared>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for DspThread {
@@ -374,7 +382,7 @@ fn dsp_loop(mut c: DspCtx, cfg: RxDspConfig) {
     }
 }
 
-fn route_lines(rx: RxId, lines: &mut Vec<LineRecord>, routes: &Routes, shared: &DspShared) {
+pub(super) fn route_lines(rx: RxId, lines: &mut Vec<LineRecord>, routes: &Routes, shared: &DspShared) {
     let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
     let targets: Vec<usize> = routes
         .iter()
@@ -948,6 +956,7 @@ fn rx_snapshot(r: &LiveRx) -> serde_json::Value {
     serde_json::json!({
         "stats": stats,
         "stream": r.receiver.stream_stats(),
+        "wifi": r.receiver.wifi().map(|w| wifi::status_json(&w.bridge.status())),
         "dsp_lines_dropped": r.dsp.shared.lines_dropped.load(Ordering::Relaxed),
         "gain": r.gain,
         "connected": r.connected,
@@ -1034,6 +1043,22 @@ fn recorder_loop(
             RecMsg::Block(b) => writer.write_block(&b).map(|n| {
                 bytes.fetch_add(n, Ordering::Relaxed);
             }),
+            RecMsg::Blocks(events, blocks) => {
+                let mut r = Ok(());
+                for mut ev in events {
+                    // A receiver event without a byte: where its next block starts.
+                    if let (Some(rx), None) = (ev.rx, ev.byte) {
+                        ev.byte = Some(writer.bytes_written(rx));
+                    }
+                    r = r.and(writer.log_event(&ev));
+                }
+                for b in &blocks {
+                    r = r.and(writer.write_block(b).map(|n| {
+                        bytes.fetch_add(n, Ordering::Relaxed);
+                    }));
+                }
+                r
+            }
             RecMsg::FifoFull { rx, polls, byte, host_ns } => {
                 let ev = Event::new(Some(rx), host_ns, Some(byte), EventKind::FifoFull { polls });
                 writer.log_stream_event(&ev).map(|logged| {
@@ -1077,9 +1102,74 @@ fn recorder_loop(
 // Hardware
 // ---------------------------------------------------------------------
 
+/// The hardware behind a live receiver.
+enum Radio {
+    /// A C5 radio head through an FX2 (or the FX2 alone).
+    Fx2(Box<Receiver>),
+    /// The Wi-Fi adapter (both antennas, combined in its DSP thread).
+    Wifi(Box<WifiRadio>),
+}
+
+impl Radio {
+    fn fx2(&self) -> Option<&Receiver> {
+        match self {
+            Radio::Fx2(r) => Some(r),
+            Radio::Wifi(_) => None,
+        }
+    }
+
+    fn wifi(&self) -> Option<&WifiRadio> {
+        match self {
+            Radio::Wifi(w) => Some(w),
+            Radio::Fx2(_) => None,
+        }
+    }
+
+    fn wifi_mut(&mut self) -> Option<&mut WifiRadio> {
+        match self {
+            Radio::Wifi(w) => Some(w),
+            Radio::Fx2(_) => None,
+        }
+    }
+
+    fn stream_stats(&self) -> Option<StreamStats> {
+        self.fx2().and_then(|r| r.stream_stats())
+    }
+
+    fn stream(&self) -> Option<&fx2::Fx2Stream> {
+        self.fx2().and_then(|r| r.stream())
+    }
+
+    fn c5(&self) -> Option<&C5Client> {
+        self.fx2().and_then(|r| r.c5())
+    }
+
+    fn poll(&mut self) -> Vec<ReceiverEvent> {
+        match self {
+            Radio::Fx2(r) => r.poll(),
+            Radio::Wifi(_) => Vec::new(),
+        }
+    }
+
+    fn calibrate(&mut self) -> Result<openvrx_hw::calib::CalibReport, String> {
+        match self {
+            Radio::Fx2(r) => r.calibrate().map_err(|e| e.to_string()),
+            Radio::Wifi(_) => Err("the Wi-Fi adapter has no sampling phase to calibrate".into()),
+        }
+    }
+
+    /// C5 settings (the Wi-Fi adapter takes its own, see `configure`).
+    fn set_settings(&mut self, s: C5Settings) -> Result<(), String> {
+        match self {
+            Radio::Fx2(r) => r.set_settings(s).map_err(|e| e.to_string()),
+            Radio::Wifi(_) => Ok(()),
+        }
+    }
+}
+
 struct LiveRx {
     rx: RxId,
-    receiver: Receiver,
+    receiver: Radio,
     dsp: DspThread,
     settings: ReceiverSettings,
     gain: u32,
@@ -1273,7 +1363,49 @@ struct Live {
     tap: Arc<RecTap>,
 }
 
-fn open_hardware(ctx: &BackendContext, wanted: &[ReceiverSettings]) -> Result<Live, String> {
+/// Opens the Wi-Fi adapter as rx0, tuned and set up like the first
+/// receiver of the list (frequency).
+fn open_wifi(ctx: &BackendContext, wanted: &[ReceiverSettings], source: &SourceSettings) -> Result<Live, String> {
+    let routes: Arc<Routes> = Arc::new(Mutex::new(Vec::new()));
+    let tap = Arc::new(RecTap::default());
+    let settings = wanted.first().cloned().unwrap_or_default();
+    let (radio, dsp) = wifi::open(
+        &source.wifi,
+        &settings,
+        dsp_config(&settings, None),
+        Arc::clone(&routes),
+        Arc::clone(&tap),
+    )?;
+    let description = radio.description();
+    ctx.message(
+        MessageLevel::Info,
+        format!(
+            "Wi-Fi adapter: starting at {} MS/s on {} (a few seconds; longer on the first start after plugging it in)",
+            source.wifi.rate_msps,
+            crate::channels::label(settings.freq_mhz)
+        ),
+    );
+    Ok(Live {
+        rxs: vec![LiveRx {
+            rx: wifi::WIFI_RX,
+            receiver: Radio::Wifi(Box::new(radio)),
+            dsp,
+            settings,
+            gain: 0,
+            gain_loop: None,
+            description,
+            fx2_serial: String::new(),
+            connected: true,
+        }],
+        routes,
+        tap,
+    })
+}
+
+fn open_hardware(ctx: &BackendContext, wanted: &[ReceiverSettings], source: &SourceSettings) -> Result<Live, String> {
+    if source.kind == SignalSource::WifiAdapter {
+        return open_wifi(ctx, wanted, source);
+    }
     let pairs = discover(ctx, wanted)?;
     let default_rx = [ReceiverSettings::default()];
     let wanted = if wanted.is_empty() { &default_rx[..] } else { wanted };
@@ -1326,7 +1458,7 @@ fn open_hardware(ctx: &BackendContext, wanted: &[ReceiverSettings]) -> Result<Li
         ctx.message(MessageLevel::Info, format!("opened {description}"));
         rxs.push(LiveRx {
             rx,
-            receiver,
+            receiver: Radio::Fx2(Box::new(receiver)),
             dsp,
             gain_loop: LiveRx::make_gain_loop(&settings, gain),
             settings,
@@ -1347,6 +1479,7 @@ fn open_hardware(ctx: &BackendContext, wanted: &[ReceiverSettings]) -> Result<Li
 // ---------------------------------------------------------------------
 
 struct State {
+    source: SourceSettings,
     receivers: Vec<ReceiverSettings>,
     video: Arc<Mutex<VideoSettings>>,
     live: Option<Live>,
@@ -1364,6 +1497,7 @@ pub fn run(ctx: BackendContext) {
         s.recording.available = true;
     });
     let mut st = State {
+        source: SourceSettings::default(),
         receivers: Vec::new(),
         video: Arc::new(Mutex::new(VideoSettings::default())),
         live: None,
@@ -1403,7 +1537,7 @@ fn ensure_live(ctx: &BackendContext, st: &mut State) -> bool {
     if st.live.is_some() {
         return true;
     }
-    match open_hardware(ctx, &st.receivers) {
+    match open_hardware(ctx, &st.receivers, &st.source) {
         Ok(l) => {
             st.hw_error = None;
             st.live = Some(l);
@@ -1426,8 +1560,16 @@ fn handle(ctx: &BackendContext, st: &mut State, cmd: AppCommand) {
                 *slot = None;
             }
         }
+        AppCommand::SetSource(source) => set_source(ctx, st, source),
         AppCommand::ConfigureReceiver { rx, config } => configure(ctx, st, rx, config),
         AppCommand::Calibrate { rx } => {
+            if st.source.kind == SignalSource::WifiAdapter {
+                // The app asks every receiver of its list; say it once.
+                if rx == 0 {
+                    ctx.message(MessageLevel::Info, "the Wi-Fi adapter has no sampling phase to calibrate");
+                }
+                return;
+            }
             if !ensure_live(ctx, st) {
                 return;
             }
@@ -1610,6 +1752,35 @@ fn open_view(ctx: &BackendContext, st: &mut State, view: usize, source: ViewSour
     });
 }
 
+/// A new signal source closes the running receivers (and the recordings
+/// of them); the app reopens its views next, which opens the new hardware.
+/// Changes the running Wi-Fi adapter can take (antennas, gain) apply live.
+fn set_source(ctx: &BackendContext, st: &mut State, source: SourceSettings) {
+    let reopen = st.source.reopen_needed(&source);
+    st.source = source.clone();
+    if reopen {
+        if st.live.is_some() {
+            stop_recording(ctx, st);
+            stop_video_recording(ctx, st);
+            st.views.iter_mut().for_each(|v| *v = None);
+            st.live = None;
+            ctx.message(MessageLevel::Info, format!("signal source: {}", source.kind.name()));
+        }
+        st.hw_error = None;
+        return;
+    }
+    let wifi = st
+        .live
+        .as_mut()
+        .and_then(|l| l.rxs.first_mut())
+        .and_then(|r| r.receiver.wifi_mut());
+    if let Some(w) = wifi {
+        if let Err(e) = w.apply(&source.wifi) {
+            ctx.message(MessageLevel::Error, format!("Wi-Fi adapter: {e}"));
+        }
+    }
+}
+
 fn configure(ctx: &BackendContext, st: &mut State, rx: RxId, config: ReceiverSettings) {
     let k = rx as usize;
     if st.receivers.len() <= k {
@@ -1625,6 +1796,22 @@ fn configure(ctx: &BackendContext, st: &mut State, rx: RxId, config: ReceiverSet
     };
     let old = std::mem::replace(&mut r.settings, config.clone());
     if old == config {
+        return;
+    }
+    if let Some(w) = r.receiver.wifi_mut() {
+        // The adapter takes only the channel from the receiver settings
+        // (its gain and antennas are in the source settings).
+        if old.freq_mhz != config.freq_mhz {
+            if let Err(e) = w.tune(config.freq_mhz) {
+                ctx.message(MessageLevel::Error, format!("Wi-Fi adapter: {e}"));
+                return;
+            }
+            let _ = r.dsp.cmd.send(DspCmd::Event(RxEvent::Retuned {
+                mhz: config.freq_mhz,
+                offset_khz: 0,
+            }));
+            note_break(&st.views, rx);
+        }
         return;
     }
     if let GainMode::Manual { index } = config.gain {
@@ -1705,11 +1892,43 @@ fn start_recording(ctx: &BackendContext, st: &mut State, folder: &Path) {
         return;
     };
     let now = now_ns();
-    let infos: Vec<ReceiverInfo> = live
+    // The Wi-Fi adapter: its two antennas as receivers 0 and 1.
+    let wifi = live.rxs.first().and_then(|r| r.receiver.wifi().map(|w| (w, r.settings.freq_mhz)));
+    let wifi_context = wifi.map(|(w, _)| w.recording_context());
+    let infos: Vec<ReceiverInfo> = match wifi {
+        Some((w, mhz)) => w.recording_infos(mhz, now),
+        None => fx2_infos(live, now),
+    };
+    let mut sidecar = Sidecar::new(RecordingSource::Hardware, infos);
+    let video = st.video.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sidecar.standard_hint = video.standard.fixed();
+    if let Err(e) = std::fs::create_dir_all(folder) {
+        ctx.message(MessageLevel::Error, format!("{}: {e}", folder.display()));
+        return;
+    }
+    sidecar.context = recording_context(st, live, &video, folder);
+    if let Some(c) = wifi_context {
+        sidecar.context.insert("wifi_adapter".into(), c);
+    }
+    let base = recording_base(folder, &sidecar.created_utc);
+    let writer = match RecordingWriter::create(&base, sidecar, WriterOptions::default()) {
+        Ok(w) => w,
+        Err(e) => {
+            ctx.message(MessageLevel::Error, format!("cannot start recording: {e}"));
+            return;
+        }
+    };
+    start_recorder(ctx, st, writer, now);
+}
+
+/// The FX2 receivers' descriptions for a recording.
+fn fx2_infos(live: &Live, now: u64) -> Vec<ReceiverInfo> {
+    live
         .rxs
         .iter()
-        .map(|r| {
-            let s = r.receiver.settings();
+        .filter_map(|r| {
+            let fx2 = r.receiver.fx2()?;
+            let s = fx2.settings();
             let mut info = ReceiverInfo::new(r.rx, s.sample_format());
             // FX2 only: the channel is the C5's saved one, known only from --mhz.
             info.channel_mhz = match r.settings.control {
@@ -1727,26 +1946,17 @@ fn start_recording(ctx: &BackendContext, st: &mut State, folder: &Path) {
                 .map(|v| v.fw)
                 .unwrap_or_default();
             info.fx2_serial = r.fx2_serial.clone();
-            info.ifclk_inverted = r.receiver.config().ifclk_inverted;
+            info.ifclk_inverted = fx2.config().ifclk_inverted;
             info.start_host_ns = now;
-            info
+            Some(info)
         })
-        .collect();
-    let mut sidecar = Sidecar::new(RecordingSource::Hardware, infos);
-    let video = st.video.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    sidecar.standard_hint = video.standard.fixed();
-    if let Err(e) = std::fs::create_dir_all(folder) {
-        ctx.message(MessageLevel::Error, format!("{}: {e}", folder.display()));
+        .collect()
+}
+
+/// Starts the recorder thread on `writer` and opens the tap to it.
+fn start_recorder(ctx: &BackendContext, st: &mut State, writer: RecordingWriter, now: u64) {
+    let Some(live) = st.live.as_ref() else {
         return;
-    }
-    sidecar.context = recording_context(st, live, &video, folder);
-    let base = recording_base(folder, &sidecar.created_utc);
-    let writer = match RecordingWriter::create(&base, sidecar, WriterOptions::default()) {
-        Ok(w) => w,
-        Err(e) => {
-            ctx.message(MessageLevel::Error, format!("cannot start recording: {e}"));
-            return;
-        }
     };
     let path = writer.paths().sidecar();
     let (tx, rx) = mpsc::sync_channel(REC_QUEUE);
@@ -1852,6 +2062,20 @@ fn tick(ctx: &BackendContext, st: &mut State, now: u64) {
         return;
     };
     for r in &mut live.rxs {
+        if let Some(w) = r.receiver.wifi_mut() {
+            if !w.end_reported {
+                if let Some(e) = w.bridge.ended() {
+                    w.end_reported = true;
+                    r.connected = false;
+                    ctx.message(MessageLevel::Error, format!("Wi-Fi adapter stopped: {}", w.end_reason(&e)));
+                }
+            }
+            r.description = w.description();
+            if let Err(e) = w.gain_tick() {
+                log::warn!("Wi-Fi adapter gain: {e}");
+            }
+            continue;
+        }
         forward_fifo_full(&live.tap, r);
         for ev in r.receiver.poll() {
             match ev {
@@ -1914,6 +2138,13 @@ fn publish_status(ctx: &BackendContext, st: &mut State) {
     if let Some(live) = st.live.as_ref() {
         for r in &live.rxs {
             devices.push(r.description.clone());
+            if let Some(w) = r.receiver.wifi() {
+                let stats = r.dsp.shared.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let dropped = r.dsp.shared.lines_dropped.load(Ordering::Relaxed);
+                warnings.extend(w.warnings());
+                per_rx.push((r.rx, w.rx_status(&r.settings, stats.as_ref(), dropped), stats));
+                continue;
+            }
             if !r.connected {
                 warnings.push(format!("rx{} C5 disconnected", r.rx));
             }

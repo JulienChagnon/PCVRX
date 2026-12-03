@@ -25,6 +25,7 @@
 //!   pictures and quality measures for tests and tools.
 
 pub mod assembler;
+pub mod chroma_nr;
 pub mod color;
 pub mod combiner;
 #[cfg(feature = "debug-png")]

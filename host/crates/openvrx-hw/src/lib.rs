@@ -46,6 +46,8 @@
 //!   Pololu Maestro driver ([`tracker::maestro::Maestro`]).
 //! - [`power`]: MMCSS "Pro Audio" registration, timer resolution and the
 //!   USB selective suspend check.
+//! - [`wsdr`]: an RTL8812BU/CU/EU Wi-Fi adapter as a two-antenna I/Q
+//!   receiver, through the `openvrx-wsdr` bridge program (host/wsdr).
 //!
 //! # Threads
 //!
@@ -72,5 +74,6 @@ pub mod fx2;
 pub mod power;
 pub mod receiver;
 pub mod tracker;
+pub mod wsdr;
 
 pub use error::{HwError, Result, XferError};

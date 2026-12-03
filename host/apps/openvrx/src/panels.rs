@@ -8,8 +8,8 @@ use crate::commands::AppCommand;
 use crate::osd::{fmt_bytes, fmt_cn, fmt_elapsed};
 use crate::settings::{
     AspectMode, BoardKind, DiversityMode, GainMode, OutputAspect, PresentModeSetting,
-    PresentTrigger, ScalingFilter, StandardChoice, VideoPreset, ViewLayout, DEFAULT_GAIN,
-    DIVIDERS, PLUGIN_DEADLINE_MS,
+    PresentTrigger, ScalingFilter, SignalSource, StandardChoice, VideoPreset, ViewLayout, WifiDiversity,
+    DEFAULT_GAIN, DIVIDERS, PLUGIN_DEADLINE_MS, WIFI_GAIN_DB, WIFI_RATES_MSPS,
 };
 use crate::theme;
 use egui::{CollapsingHeader, ComboBox, DragValue, RichText, Slider, Ui};
@@ -54,7 +54,10 @@ pub fn show(ui: &mut Ui, app: &mut OpenvrxApp) {
     });
     ui.add_space(6.0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        section(ui, "Receivers", true, |ui| receivers(ui, app));
+        section(ui, "Signal source", true, |ui| signal_source(ui, app));
+        if app.settings.source.kind == SignalSource::Fx2C5 {
+            section(ui, "Receivers", true, |ui| receivers(ui, app));
+        }
         section(ui, "Video", true, |ui| video(ui, app));
         section(ui, "Recording", true, |ui| recording(ui, app));
         section(ui, "Display", false, |ui| display(ui, app));
@@ -190,6 +193,49 @@ fn receivers(ui: &mut Ui, app: &mut OpenvrxApp) {
     ui.label("Port and serial changes apply on the next start.");
     if let Some(rx) = calibrate {
         app.send(AppCommand::Calibrate { rx });
+    }
+}
+
+fn signal_source(ui: &mut Ui, app: &mut OpenvrxApp) {
+    let s = &mut app.settings.source;
+    egui::Grid::new("source-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        key(ui, "Source");
+        combo(ui, "source", &mut s.kind, &SignalSource::ALL, |k| k.name().to_string());
+        ui.end_row();
+        if s.kind != SignalSource::WifiAdapter {
+            return;
+        }
+        let w = &mut s.wifi;
+        key(ui, "Sample rate");
+        combo(ui, "wifi-rate", &mut w.rate_msps, &WIFI_RATES_MSPS, |r| format!("{r} MS/s"));
+        ui.end_row();
+        key(ui, "Antennas");
+        combo(ui, "wifi-div", &mut w.diversity, &WifiDiversity::ALL, |d| d.name().to_string());
+        ui.end_row();
+        key(ui, "Gain");
+        ui.horizontal(|ui| {
+            let mut auto = w.gain_db.is_none();
+            if ui.checkbox(&mut auto, "AGC").changed() {
+                w.gain_db = if auto { None } else { Some(30.0) };
+            }
+            if let Some(g) = w.gain_db.as_mut() {
+                ui.add(Slider::new(g, WIFI_GAIN_DB.0..=WIFI_GAIN_DB.1).suffix(" dB").step_by(1.0));
+            }
+        });
+        ui.end_row();
+        key(ui, "Polarity");
+        ui.checkbox(&mut w.invert, "Inverted (if the picture is a negative)");
+        ui.end_row();
+    });
+    if s.kind == SignalSource::WifiAdapter {
+        ui.label(
+            RichText::new(
+                "One receiver, two antennas. 20 MS/s covers about 18 MHz and uses half the CPU of 40. \
+                 Rate and polarity changes restart the adapter; antennas and gain apply at once.",
+            )
+            .size(theme::SIZE_SMALL)
+            .color(theme::DIM),
+        );
     }
 }
 

@@ -68,9 +68,19 @@ impl DirtyRows {
         self.bits.iter().all(|&w| w == 0)
     }
 
-    #[cfg(test)]
     pub fn is_set(&self, row: usize) -> bool {
         row < self.rows && self.bits[row / 64] & (1 << (row % 64)) != 0
+    }
+
+    /// Adds the rows of `other` (same row count).
+    pub fn merge(&mut self, other: &DirtyRows) {
+        for (a, b) in self.bits.iter_mut().zip(&other.bits) {
+            *a |= *b;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bits.fill(0);
     }
 
     /// Appends the dirty rows as coalesced ranges to `out` and clears them.
@@ -184,6 +194,18 @@ struct Shared {
     damage: Vec<u8>,
     row_source: Vec<u8>,
     dirty: DirtyRows,
+    /// Rows of the next field published after a field ended that the
+    /// display has not taken yet. They wait for the following take, so the
+    /// take that reports the field end shows that field alone (no top of
+    /// the next field over the bottom of the finished one).
+    held: DirtyRows,
+    /// Finished-field rows that `held` rows overwrote before the display
+    /// took them (the display gets these instead).
+    saved: DirtyRows,
+    saved_y: Vec<f16>,
+    saved_uv: Vec<f16>,
+    saved_damage: Vec<u8>,
+    saved_row_source: Vec<u8>,
     resized: bool,
     lines: u32,
     /// Lines published since the last wake.
@@ -272,6 +294,7 @@ impl FrameExchange {
         shared.dirty.drain_ranges(&mut staging.ranges);
         let w = shared.width;
         let mut rows = 0;
+        let any_saved = !shared.saved.is_empty();
         for r in &staging.ranges {
             let (a, b) = (r.start as usize, r.end as usize);
             rows += (b - a) as u32;
@@ -279,7 +302,23 @@ impl FrameExchange {
             staging.uv[2 * a * w..2 * b * w].copy_from_slice(&shared.uv[2 * a * w..2 * b * w]);
             staging.damage[a * w..b * w].copy_from_slice(&shared.damage[a * w..b * w]);
             staging.row_source[a..b].copy_from_slice(&shared.row_source[a..b]);
+            if any_saved {
+                // Rows the next field already overwrote: the finished field's copy.
+                for row in (a..b).filter(|&row| shared.saved.is_set(row)) {
+                    let (p, q) = (row * w, (row + 1) * w);
+                    staging.y[p..q].copy_from_slice(&shared.saved_y[p..q]);
+                    staging.uv[2 * p..2 * q].copy_from_slice(&shared.saved_uv[2 * p..2 * q]);
+                    staging.damage[p..q].copy_from_slice(&shared.saved_damage[p..q]);
+                    staging.row_source[row] = shared.saved_row_source[row];
+                }
+            }
         }
+        shared.saved.clear();
+        // The next field's held rows go out with the next take.
+        let held = std::mem::take(&mut shared.held);
+        shared.dirty.merge(&held);
+        shared.held = held;
+        shared.held.clear();
         staging.history_new.clear();
         if shared.history_on {
             // Fields completed since the last take (at most HISTORY: older
@@ -297,6 +336,13 @@ impl FrameExchange {
             }
             staging.history_count = shared.history_count;
             staging.row_new.clone_from(&shared.row_new);
+            // Held rows (all that is dirty after the take) still show the
+            // finished field on the display side.
+            for row in 0..shared.height.min(staging.row_new.len()) {
+                if shared.dirty.is_set(row) {
+                    staging.row_new[row] = 0;
+                }
+            }
         }
         let info = UpdateInfo {
             width: shared.width,
@@ -364,10 +410,46 @@ impl FrameProducer {
                 s.row_source.clear();
                 s.row_source.resize(h, COMBINED);
                 s.dirty.resize(h);
+                s.held.resize(h);
+                s.saved.resize(h);
+                s.saved_y.clear();
+                s.saved_y.resize(w * h, f16::ZERO);
+                s.saved_uv.clear();
+                s.saved_uv.resize(2 * w * h, f16::ZERO);
+                s.saved_damage.clear();
+                s.saved_damage.resize(w * h, 0);
+                s.saved_row_source.clear();
+                s.saved_row_source.resize(h, COMBINED);
                 s.resized = true;
                 s.history_count = 0;
                 s.row_new.clear();
                 s.row_new.resize(h, 0);
+            }
+            // A field ended and the display has not taken it yet: these rows
+            // belong to the next field. Hold them for the following take,
+            // and first keep aside the finished field's rows they overwrite
+            // that the display has not copied. A second field end before a
+            // take gives up on the first: the display then gets the newest.
+            let pending_field = s.fields > 0 && !resized_now;
+            let hold = pending_field && !update.field_done;
+            if pending_field && update.field_done {
+                let sh = &mut *s;
+                sh.saved.clear();
+                sh.dirty.merge(&sh.held);
+                sh.held.clear();
+            }
+            if hold {
+                let sh = &mut *s;
+                for row in a..b {
+                    if sh.dirty.is_set(row) && !sh.saved.is_set(row) {
+                        let (p, q) = (row * w, (row + 1) * w);
+                        sh.saved_y[p..q].copy_from_slice(&sh.y[p..q]);
+                        sh.saved_uv[2 * p..2 * q].copy_from_slice(&sh.uv[2 * p..2 * q]);
+                        sh.saved_damage[p..q].copy_from_slice(&sh.damage[p..q]);
+                        sh.saved_row_source[row] = sh.row_source[row];
+                        sh.saved.mark(row..row + 1);
+                    }
+                }
             }
             s.y[a * w..b * w].copy_from_slice(&self.y);
             s.uv[2 * a * w..2 * b * w].copy_from_slice(&self.uv);
@@ -377,7 +459,11 @@ impl FrameProducer {
             if frame.row_source.len() == h {
                 s.row_source[a..b].copy_from_slice(&frame.row_source[a..b]);
             }
-            s.dirty.mark(a..b);
+            if hold {
+                s.held.mark(a..b);
+            } else {
+                s.dirty.mark(a..b);
+            }
             s.lines = s.lines.saturating_add(update.lines);
             if update.field_done {
                 s.fields += 1;
@@ -610,7 +696,8 @@ mod tests {
                 assert_eq!(st.history_new, vec![0]);
             }
         }
-        // Half of field 3 (0.4).
+        // Half of field 3 (0.4), published before the display took field 2:
+        // held, so this take shows field 2 alone and flags no row as new.
         p.publish(&frame(4, 4, 0.4), up(0..2, false));
         let _ = ex.take(&mut st).unwrap();
         assert_eq!(st.history_new, vec![1, 2]);
@@ -619,6 +706,12 @@ mod tests {
             let v = st.history[n % HISTORY].y[5].to_f32();
             assert!((v - val).abs() < 1e-3, "field {n}: {v}");
         }
+        assert!((st.y[0].to_f32() - 0.3).abs() < 1e-3);
+        assert_eq!(st.row_new, vec![0, 0, 0, 0]);
+        // The next take brings the held rows of field 3.
+        let _ = ex.take(&mut st).unwrap();
+        assert_eq!(st.ranges, vec![0..2]);
+        assert!((st.y[0].to_f32() - 0.4).abs() < 1e-3);
         assert_eq!(st.row_new, vec![1, 1, 0, 0]);
         // More fields than slots between takes: only the newest HISTORY come.
         for val in [0.5f32, 0.6, 0.7, 0.8] {
@@ -628,6 +721,55 @@ mod tests {
         assert_eq!(st.history_new, vec![4, 5, 6]);
         assert!((st.history[6 % HISTORY].y[0].to_f32() - 0.8).abs() < 1e-3);
         assert_eq!(st.row_new, vec![0, 0, 0, 0]);
+    }
+
+    /// The Balanced seam: the next field's top rows arrive in a burst
+    /// before the display takes the finished field. The take that reports
+    /// the field end must show that field alone, including rows the burst
+    /// overwrote before the display copied them.
+    #[test]
+    fn field_end_take_shows_that_field_alone() {
+        let ex = FrameExchange::new();
+        let mut p = ex.producer();
+        let mut st = UploadStaging::default();
+        let up = |rows: Range<usize>, field_done: bool| RowUpdate {
+            rows,
+            lines: 1,
+            field_done,
+            frame_done: false,
+            newest_line_ns: 0,
+        };
+        p.publish(&frame(4, 8, 0.0), up(0..8, true)); // sizes the exchange
+        let _ = ex.take(&mut st).unwrap();
+        // Field A: the top half is taken mid-field, the bottom half is not.
+        p.publish(&frame(4, 8, 0.2), up(0..4, false));
+        let _ = ex.take(&mut st).unwrap();
+        p.publish(&frame(4, 8, 0.2), up(4..8, true));
+        // Field B's burst covers rows 0..6 before the display wakes: rows
+        // 4..6 of A were never taken and must come from the saved copy.
+        p.publish(&frame(4, 8, 0.7), up(0..6, false));
+        let i = ex.take(&mut st).unwrap();
+        assert_eq!(i.fields_completed, 1);
+        assert_eq!(st.ranges, vec![4..8]);
+        for row in 0..8 {
+            let v = st.y[row * 4].to_f32();
+            assert!((v - 0.2).abs() < 1e-3, "row {row}: {v} (field A expected)");
+        }
+        // Then field B's held rows, and nothing completes with them.
+        let i = ex.take(&mut st).unwrap();
+        assert_eq!(i.fields_completed, 0);
+        assert_eq!(st.ranges, vec![0..6]);
+        assert!((st.y[0].to_f32() - 0.7).abs() < 1e-3);
+        assert!((st.y[7 * 4].to_f32() - 0.2).abs() < 1e-3);
+        assert!(ex.take(&mut st).is_none());
+        // A second field end before any take: the display gets the newest.
+        p.publish(&frame(4, 8, 0.3), up(0..8, true));
+        p.publish(&frame(4, 8, 0.5), up(0..3, false));
+        p.publish(&frame(4, 8, 0.5), up(3..8, true));
+        let i = ex.take(&mut st).unwrap();
+        assert_eq!(i.fields_completed, 2);
+        assert!((st.y[0].to_f32() - 0.5).abs() < 1e-3);
+        assert!((st.y[7 * 4].to_f32() - 0.5).abs() < 1e-3);
     }
 
     #[test]

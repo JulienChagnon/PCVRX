@@ -3,9 +3,11 @@
 //!
 //! ```text
 //! openvrx-cli inspect REC [OUT_DIR]           lane activity, I/Q histograms, a sync-free FM strip image
-//! openvrx-cli decode  REC [OUT_DIR] [FRAMES] [--steady-osd]
+//! openvrx-cli decode  REC [OUT_DIR] [FRAMES] [--steady-osd] [--dump-lines PATH]
 //!                                             frames through the live DSP and video chain (raw preset;
-//!                                             --steady-osd: line-doubled fields as in the app's default)
+//!                                             --steady-osd: line-doubled fields as in the app's default;
+//!                                             --dump-lines: every DSP line to PATH, each as u32 count,
+//!                                             u16 field line, u16 parity, u64 field seq, f32 IRE, LE)
 //! openvrx-cli decode  REC OUT_DIR FRAMES --live [--preset NAME] [--no-steady-osd]
 //!                                             the app's live video path instead: preset (default
 //!                                             low_latency), streaming, every line through the combiner
@@ -55,6 +57,8 @@
 //!                                             far from 0 = the tracked blanking level is off)
 //! ```
 //! REC is any file of a recording (`NAME.openvrx.json`, `NAME.rx0.bin`) or its base path.
+//! A Wi-Fi adapter recording (two antennas as receivers 0 and 1) is decoded with the antennas
+//! combined as in the live app (`feed.rs`); the other commands read receiver 0.
 
 use openvrx_core::{Frame, LanePreset, LineRecord};
 use openvrx_dsp::{RxDsp, RxDspConfig, RxStats};
@@ -67,6 +71,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod feed;
 mod filter;
 mod scan;
 
@@ -112,7 +117,7 @@ fn main() {
                     f.as_mut(),
                 )
             } else {
-                decode(rec, &out, frames, args.iter().any(|a| a == "--steady-osd"), f.as_mut())
+                decode(rec, &out, frames, args.iter().any(|a| a == "--steady-osd"), f.as_mut(), &args)
             };
             match &f {
                 Some(f) => r.and(f.report(&args)),
@@ -255,30 +260,43 @@ fn walk_frames(
     steady_osd: bool,
     demod: openvrx_dsp::DemodKind,
     preset: &str,
+    mut dump: Option<&mut dyn std::io::Write>,
     mut on_frame: impl FnMut(&Frame) -> Result<bool, String>,
 ) -> Result<(u64, RxStats), String> {
-    let info = rec.receiver(0).map_err(|e| e.to_string())?.clone();
-    let cfg = RxDspConfig {
-        sample_format: info.sample_format.clone(),
-        standard: None,
-        demod,
-        ..RxDspConfig::default()
-    };
+    let cfg = feed::dsp_config(
+        rec,
+        RxDspConfig {
+            standard: None,
+            demod,
+            ..RxDspConfig::default()
+        },
+    )?;
     let mut dsp = RxDsp::new(0, cfg);
-    let mut r = rec.raw_reader(0).map_err(|e| e.to_string())?;
+    let mut r = feed::Feed::open(rec, 1 << 18)?;
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
-    let mut buf = vec![0u8; 1 << 18];
     let mut total_lines = 0u64;
     'read: loop {
-        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
+        if r.read()? == 0 {
             break;
         }
         lines.clear();
-        dsp.push_bytes(&buf[..n], 0, &mut lines);
+        r.push(&mut dsp, 0, &mut lines);
         for line in lines.drain(..) {
             total_lines += 1;
+            if let Some(w) = dump.as_mut() {
+                // --dump-lines: u32 sample count, u16 field line, u16 parity
+                // (0 top), u64 field seq, then the samples as f32 (IRE), LE.
+                let mut b = Vec::with_capacity(16 + 4 * line.samples.len());
+                b.extend_from_slice(&(line.samples.len() as u32).to_le_bytes());
+                b.extend_from_slice(&line.field_line.to_le_bytes());
+                b.extend_from_slice(&(line.parity as u16).to_le_bytes());
+                b.extend_from_slice(&line.field_seq.to_le_bytes());
+                for s in &line.samples {
+                    b.extend_from_slice(&s.to_le_bytes());
+                }
+                w.write_all(&b).map_err(|e| e.to_string())?;
+            }
             let std = line.standard;
             if pipe.as_ref().is_none_or(|(s, _)| *s != std) {
                 let mut cfg = VideoConfig::preset(preset, std).ok_or(format!("unknown preset {preset}"))?;
@@ -309,6 +327,7 @@ fn decode(
     frames: usize,
     steady_osd: bool,
     mut filter: Option<&mut filter::CliFilter>,
+    args: &[String],
 ) -> Result<(), String> {
     let rec = Recording::open(path).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
@@ -317,7 +336,12 @@ fn decode(
         None => ("raw".to_string(), steady_osd),
     };
     let mut saved = 0;
-    let (total_lines, stats) = walk_frames(&rec, steady_osd, openvrx_dsp::DemodKind::Polar, &preset, |f| {
+    let mut dump = match opt(args, "--dump-lines") {
+        Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p).map_err(|e| e.to_string())?)),
+        None => None,
+    };
+    let dump_w = dump.as_mut().map(|w| w as &mut dyn std::io::Write);
+    let (total_lines, stats) = walk_frames(&rec, steady_osd, openvrx_dsp::DemodKind::Polar, &preset, dump_w, |f| {
         if saved >= frames {
             return Ok(false);
         }
@@ -367,22 +391,23 @@ fn decode_live(
     let preset = preset.as_str();
     let rec = Recording::open(path).map_err(|e| e.to_string())?;
     let info = rec.receiver(0).map_err(|e| e.to_string())?.clone();
-    let cfg = RxDspConfig {
-        sample_format: info.sample_format.clone(),
-        standard: None,
-        ..RxDspConfig::default()
-    };
+    let cfg = feed::dsp_config(
+        &rec,
+        RxDspConfig {
+            standard: None,
+            ..RxDspConfig::default()
+        },
+    )?;
     let word = info.sample_format.lanes.word_bytes.max(1) as u64;
     let ns_per_byte = 1e9 / (info.sample_rate_hz * word as f64);
     let mut dsp = RxDsp::new(0, cfg);
-    let mut r = rec.raw_reader(0).map_err(|e| e.to_string())?;
+    let mut r = feed::Feed::open(&rec, BLOCK)?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
-    let mut buf = vec![0u8; BLOCK];
     let (mut byte, mut saved, mut fields) = (0u64, 0usize, 0u64);
     'read: loop {
-        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = r.read()?;
         if n == 0 {
             break;
         }
@@ -390,7 +415,7 @@ fn decode_live(
         // The FX2 stamps a block when it completes: the time of its last byte.
         let host_ns = (byte as f64 * ns_per_byte) as u64 + 1_000_000_000;
         lines.clear();
-        dsp.push_bytes(&buf[..n], host_ns, &mut lines);
+        r.push(&mut dsp, host_ns, &mut lines);
         for line in lines.drain(..) {
             let std = line.standard;
             if pipe.as_ref().is_none_or(|(s, _)| *s != std) {
@@ -854,7 +879,7 @@ fn lumas(
     let mut seen = 0usize;
     let mut damage = 0u64;
     let mut pixels = 0u64;
-    let (lines, stats) = walk_frames(rec, false, demod, preset, |f| {
+    let (lines, stats) = walk_frames(rec, false, demod, preset, None, |f| {
         seen += 1;
         if seen > skip {
             damage += f.damage.iter().filter(|&&d| d != 0).count() as u64;
@@ -982,15 +1007,16 @@ fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let out = args.first().filter(|a| !a.starts_with("--")).ok_or("lines needs an output CSV path")?;
     let rec = Recording::open(path).map_err(|e| e.to_string())?;
-    let info = rec.receiver(0).map_err(|e| e.to_string())?.clone();
-    let cfg = RxDspConfig {
-        sample_format: info.sample_format.clone(),
-        standard: None,
-        demod: parse_demod(args, "--demod", openvrx_dsp::DemodKind::Polar)?,
-        ..RxDspConfig::default()
-    };
+    let cfg = feed::dsp_config(
+        &rec,
+        RxDspConfig {
+            standard: None,
+            demod: parse_demod(args, "--demod", openvrx_dsp::DemodKind::Polar)?,
+            ..RxDspConfig::default()
+        },
+    )?;
     let mut dsp = RxDsp::new(0, cfg);
-    let mut r = rec.raw_reader(0).map_err(|e| e.to_string())?;
+    let mut r = feed::Feed::open(&rec, 1 << 18)?;
     let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
     let io = |e: std::io::Error| e.to_string();
     writeln!(
@@ -1024,16 +1050,14 @@ fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
         None => Vec::new(),
     };
     let mut prof: BTreeMap<u64, (Vec<f64>, u32, f64)> = BTreeMap::new(); // sum, lines, samples per us
-    let mut buf = vec![0u8; 1 << 18];
     let mut lines: Vec<LineRecord> = Vec::new();
     let mut count = 0u64;
     loop {
-        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
+        if r.read()? == 0 {
             break;
         }
         lines.clear();
-        dsp.push_bytes(&buf[..n], 0, &mut lines);
+        r.push(&mut dsp, 0, &mut lines);
         for l in &lines {
             if profile_fields.contains(&l.field_seq) && !l.quality.flags.contains(openvrx_core::LineFlags::VBI) {
                 let par = l.standard.params();
@@ -1114,6 +1138,11 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
     // Estimated ms of samples dropped at the FX2 pins (fifo_full events).
     let mut fifo_ms: BTreeMap<u64, f64> = BTreeMap::new();
     for e in &rec.events().events {
+        // Receiver 0's file positions (a Wi-Fi adapter recording logs each
+        // gap on both antennas).
+        if e.rx.is_some_and(|rx| rx != 0) {
+            continue;
+        }
         if let (Some(byte), openvrx_format::EventKind::UsbGap { lost_bytes, .. }) = (e.byte, &e.kind) {
             *gap_ms.entry(byte / win_bytes as u64).or_default() += *lost_bytes as f64 / byte_rate * 1e3;
         }
@@ -1123,31 +1152,31 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
     }
 
     let demod = parse_demod(args, "--demod", openvrx_dsp::DemodKind::Polar)?;
-    let cfg = RxDspConfig {
-        sample_format: info.sample_format.clone(),
-        standard: None,
-        demod,
-        ..RxDspConfig::default()
-    };
+    let cfg = feed::dsp_config(
+        &rec,
+        RxDspConfig {
+            standard: None,
+            demod,
+            ..RxDspConfig::default()
+        },
+    )?;
     let mut dsp = RxDsp::new(0, cfg);
-    let mut r = rec.raw_reader(0).map_err(|e| e.to_string())?;
+    let mut r = feed::Feed::open(&rec, win_bytes.min(1 << 18))?;
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
-    let mut buf = vec![0u8; win_bytes.min(1 << 18)];
     let mut relocks_before = 0u64;
     println!("    t_s  lock       cn_db  clip%  relocks  damaged%  frames  gap_ms  fifo_ms");
     for w in 0u64.. {
         let (mut damaged, mut pixels, mut frames, mut left, mut eof) = (0u64, 0u64, 0u32, win_bytes, false);
         while left > 0 {
-            let take = left.min(buf.len());
-            let n = r.read(&mut buf[..take]).map_err(|e| e.to_string())?;
+            let n = r.read_up_to(left)?;
             if n == 0 {
                 eof = true;
                 break;
             }
             left -= n;
             lines.clear();
-            dsp.push_bytes(&buf[..n], 0, &mut lines);
+            r.push(&mut dsp, 0, &mut lines);
             for line in lines.drain(..) {
                 let std = line.standard;
                 if pipe.as_ref().is_none_or(|(s, _)| *s != std) {

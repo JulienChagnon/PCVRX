@@ -11,7 +11,7 @@
 
 use crate::channels::{self, BANDS};
 use crate::keys::{key_name, Action, BINDINGS};
-use crate::settings::VideoPreset;
+use crate::settings::{SignalSource, VideoPreset};
 use crate::theme::{self, ACCENT, ACCENT_SOFT, DIM, FAINT, HOVER, LINE, RAISED, TEXT};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::sync::mpsc;
@@ -78,11 +78,13 @@ pub enum MenuPick {
     Act(Action),
     Tune(u32),
     Preset(VideoPreset),
+    Source(SignalSource),
 }
 
 /// The live state shown in the menu's header.
 pub struct MenuStatus {
     pub mhz: u32,
+    pub source: SignalSource,
     pub preset: VideoPreset,
     /// Why the preset cannot run as chosen (plugin mode with no plugin).
     pub preset_note: Option<&'static str>,
@@ -188,6 +190,8 @@ impl Menu {
                         .max_height((ui.available_height() - footer_h).max(120.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            source_picker(ui, st.source, &mut picks);
+                            divider(ui);
                             self.channel_picker(ui, st.mhz, &mut picks);
                             divider(ui);
                             preset_picker(ui, st.preset, st.preset_note, &mut picks);
@@ -339,6 +343,33 @@ impl Menu {
             }
         }
     }
+}
+
+/// Where the samples come from: FX2 + C5 receivers or the Wi-Fi adapter,
+/// as one segmented row (the views reopen on the new hardware).
+fn source_picker(ui: &mut egui::Ui, current: SignalSource, picks: &mut Vec<MenuPick>) {
+    theme::section(ui, "Signal source");
+    let n = SignalSource::ALL.len() as f32;
+    let w = (ui.available_width() - 4.0 * (n - 1.0)) / n;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for s in SignalSource::ALL {
+            let on = s == current;
+            let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+            let p = ui.painter();
+            let fill = if on { ACCENT } else if r.hovered() { HOVER } else { RAISED };
+            p.rect_filled(rect, theme::R, fill);
+            let color = if on { theme::ON_ACCENT } else { TEXT };
+            p.text(rect.center(), Align2::CENTER_CENTER, s.name(), theme::body(), color);
+            let tip = match s {
+                SignalSource::Fx2C5 => "ESP32-C5 radio heads through FX2 boards",
+                SignalSource::WifiAdapter => "RTL8812BU Wi-Fi adapter (Archer T3U): both antennas combined",
+            };
+            if r.on_hover_text(tip).clicked() && !on {
+                picks.push(MenuPick::Source(s));
+            }
+        }
+    });
 }
 
 fn divider(ui: &mut egui::Ui) {

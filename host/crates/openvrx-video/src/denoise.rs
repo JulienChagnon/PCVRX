@@ -21,6 +21,7 @@
 //! it depends on are available, and the result is identical to processing
 //! the whole frame at once.
 
+use crate::chroma_nr::{self, ChromaNr};
 use crate::motion::{self, MotionField, Plane, SearchParams};
 use crate::util::{scratch_any, smoothstep, Rows3Mut};
 use openvrx_core::quality::damage;
@@ -56,6 +57,12 @@ pub struct DenoiseConfig {
     /// Mean absolute Y difference that counts as a scene cut (raised to
     /// three times the noise level when the picture is noisier).
     pub scene_cut: f32,
+    /// Chroma noise reduction ([`crate::chroma_nr`]): U/V smoothed with a
+    /// width that follows each row's C/N.
+    pub chroma_nr: bool,
+    /// Largest vertical chroma sigma in rows (latency: about 3 sigma rows
+    /// of lookahead; 0 smooths along the line only).
+    pub chroma_v_max: f32,
 }
 
 impl Default for DenoiseConfig {
@@ -69,6 +76,8 @@ impl Default for DenoiseConfig {
             motion_hi: 2.5,
             damage_threshold: damage::CLICK,
             scene_cut: 0.06,
+            chroma_nr: false,
+            chroma_v_max: 10.0,
         }
     }
 }
@@ -83,7 +92,7 @@ impl DenoiseConfig {
     }
 
     pub fn is_active(&self) -> bool {
-        self.temporal != TemporalMode::Off || self.spatial > 0.0
+        self.temporal != TemporalMode::Off || self.spatial > 0.0 || self.chroma_nr
     }
 }
 
@@ -124,6 +133,9 @@ pub struct Denoiser {
     k_sum: f64,
     sigma_frame: (f32, f32),
     last: DenoiseStats,
+    chroma: ChromaNr,
+    /// Median row C/N of the previous frame (sets the vertical chroma width).
+    chroma_cn: Option<f32>,
 }
 
 impl Denoiser {
@@ -150,6 +162,8 @@ impl Denoiser {
             k_sum: 0.0,
             sigma_frame: (0.0, 0.0),
             last: DenoiseStats::default(),
+            chroma: ChromaNr::default(),
+            chroma_cn: None,
         }
     }
 
@@ -173,6 +187,7 @@ impl Denoiser {
         self.prev_motion = None;
         self.measured = None;
         self.active = false;
+        self.chroma_cn = None;
     }
 
     /// Rows of `frame` below row r needed before r can be finished.
@@ -216,6 +231,10 @@ impl Denoiser {
         // processing see the same value.
         let (sy, sc) = self.measured.unwrap_or((0.01, 0.015));
         self.sigma_frame = (sy.max(0.002), sc.max(0.002));
+        if self.cfg.chroma_nr {
+            let sv = chroma_nr::sigma_for_cn(self.chroma_cn.unwrap_or(24.0)).min(self.cfg.chroma_v_max.max(0.0));
+            self.chroma.begin(w, h, sv);
+        }
         self.active = true;
     }
 
@@ -230,8 +249,14 @@ impl Denoiser {
         let ready = if complete { h } else { rows_ready.min(h) };
         let (sy, sc) = self.sigma_frame;
 
-        // 1. Spatial stage (or copy).
-        let sp_target = if complete { h } else { ready.saturating_sub(1) };
+        // 1. Spatial stage (or copy), then the chroma smoother's U/V.
+        let mut sp_target = if complete { h } else { ready.saturating_sub(1) };
+        // Only on frames it was started for (switched on mid-frame: from the next one).
+        let chroma_on = self.cfg.chroma_nr && self.chroma.is_for(w, h);
+        if chroma_on {
+            let c_done = self.chroma.advance(input, ready, parallel);
+            sp_target = sp_target.min(c_done);
+        }
         if sp_target > self.sp_done {
             let r0 = self.sp_done;
             let strength = self.cfg.spatial.clamp(0.0, 1.0);
@@ -252,6 +277,13 @@ impl Denoiser {
                 ys.chunks_mut(w).zip(us.chunks_mut(w)).zip(vs.chunks_mut(w)).enumerate().for_each(job);
             }
             sp.damage[r0 * w..sp_target * w].copy_from_slice(&input.damage[r0 * w..sp_target * w]);
+            if chroma_on {
+                for r in r0..sp_target {
+                    let (u, v) = self.chroma.row(r);
+                    sp.u[r * w..(r + 1) * w].copy_from_slice(u);
+                    sp.v[r * w..(r + 1) * w].copy_from_slice(v);
+                }
+            }
             self.sp_done = sp_target;
         }
         let sp = self.sp.as_ref().expect("spatial buffer");
@@ -380,6 +412,20 @@ impl Denoiser {
         let r = self.advance(input, input.height, true, out, parallel);
         out.meta = input.meta.clone();
         let (w, h) = (input.width, input.height);
+        if self.cfg.chroma_nr {
+            // C/N (or the noise level as C/N) of the frame's rows, median.
+            let mut cn: Vec<f32> = input
+                .row_quality
+                .iter()
+                .map(|q| if q.cn_db.is_finite() { q.cn_db } else { 24.0 - (q.noise_ire - 3.0) * 1.4 })
+                .filter(|c| c.is_finite())
+                .collect();
+            if !cn.is_empty() {
+                let mid = cn.len() / 2;
+                cn.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+                self.chroma_cn = Some(cn[mid]);
+            }
+        }
         let flat_y = flat_noise(&input.y, w, h);
         let flat_c = 0.5 * (flat_noise(&input.u, w, h) + flat_noise(&input.v, w, h));
         let mut q: Vec<f32> = input.row_quality.iter().map(|q| q.noise_ire).filter(|n| n.is_finite()).collect();

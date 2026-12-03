@@ -684,6 +684,116 @@ impl Default for ReceiverSettings {
 }
 
 // ---------------------------------------------------------------------
+// Signal source
+// ---------------------------------------------------------------------
+
+/// Where the live receivers' samples come from.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalSource {
+    /// ESP32-C5 radio heads through FX2 bridges (the receivers list).
+    #[default]
+    Fx2C5,
+    /// An RTL8812BU/CU/EU Wi-Fi adapter (TP-Link Archer T3U and others):
+    /// one receiver, two antennas, through the openvrx-wsdr bridge.
+    WifiAdapter,
+}
+
+impl SignalSource {
+    pub const ALL: [SignalSource; 2] = [SignalSource::Fx2C5, SignalSource::WifiAdapter];
+    pub fn name(self) -> &'static str {
+        match self {
+            SignalSource::Fx2C5 => "FX2 + C5",
+            SignalSource::WifiAdapter => "Wi-Fi adapter",
+        }
+    }
+}
+
+/// How the Wi-Fi adapter's two antennas are used.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiDiversity {
+    /// Both antennas, combined before the FM discriminator (maximal ratio).
+    #[default]
+    Combine,
+    /// Antenna A only.
+    PathA,
+    /// Antenna B only.
+    PathB,
+}
+
+impl WifiDiversity {
+    pub const ALL: [WifiDiversity; 3] = [WifiDiversity::Combine, WifiDiversity::PathA, WifiDiversity::PathB];
+    pub fn name(self) -> &'static str {
+        match self {
+            WifiDiversity::Combine => "Combine A+B",
+            WifiDiversity::PathA => "Antenna A",
+            WifiDiversity::PathB => "Antenna B",
+        }
+    }
+}
+
+/// Wi-Fi adapter sample rates that stream without gaps (USB 3 only).
+pub const WIFI_RATES_MSPS: [u32; 2] = [20, 40];
+/// Wi-Fi adapter fixed gain range, dB (the 8812BU's IGI range).
+pub const WIFI_GAIN_DB: (f32, f32) = (0.0, 50.0);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WifiSettings {
+    /// 40 MS/s (default) or 20 MS/s (half the CPU). The adapter is tuned
+    /// off the channel (`openvrx_hw::wsdr::lo_offset_hz`); at 20 MS/s that
+    /// puts the channel 5 MHz from the band edge, which cuts the FM
+    /// sidebands, upsets the C/N reading (and so the adaptive video
+    /// low-pass) and costs some detail.
+    pub rate_msps: u32,
+    pub diversity: WifiDiversity,
+    /// None: OpenVRX's gain loop (`backend::wifi::GainLoop`; the chip's own
+    /// AGC is never used); else a fixed gain in dB.
+    pub gain_db: Option<f32>,
+    /// FM polarity: true when sync is the highest frequency. The T3U
+    /// with a normal VTX needs false (2026-12-02).
+    pub invert: bool,
+    /// The bridge program; None looks for it (OPENVRX_WSDR, next to the
+    /// app, host/wsdr/build, PATH).
+    pub bridge: Option<PathBuf>,
+}
+
+impl Default for WifiSettings {
+    fn default() -> Self {
+        WifiSettings {
+            rate_msps: 40,
+            diversity: WifiDiversity::Combine,
+            gain_db: None,
+            invert: false,
+            bridge: None,
+        }
+    }
+}
+
+impl WifiSettings {
+    /// Changes that need the bridge restarted (the rest apply live).
+    pub fn restart_needed(&self, other: &WifiSettings) -> bool {
+        self.rate_msps != other.rate_msps || self.bridge != other.bridge || self.invert != other.invert
+    }
+}
+
+/// The signal source and its settings, as the backend gets them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSettings {
+    pub kind: SignalSource,
+    pub wifi: WifiSettings,
+}
+
+impl SourceSettings {
+    /// A change that replaces the hardware (views must reopen).
+    pub fn reopen_needed(&self, other: &SourceSettings) -> bool {
+        self.kind != other.kind || (self.kind == SignalSource::WifiAdapter && self.wifi.restart_needed(&other.wifi))
+    }
+}
+
+// ---------------------------------------------------------------------
 // Recording, views
 // ---------------------------------------------------------------------
 
@@ -862,6 +972,7 @@ pub struct AppSettings {
     pub version: u32,
     pub display: DisplaySettings,
     pub video: VideoSettings,
+    pub source: SourceSettings,
     pub receivers: Vec<ReceiverSettings>,
     pub recording: RecordingSettings,
     pub views: Vec<ViewSettings>,
@@ -873,6 +984,7 @@ impl Default for AppSettings {
             version: SETTINGS_VERSION,
             display: DisplaySettings::default(),
             video: VideoSettings::default(),
+            source: SourceSettings::default(),
             receivers: default_receivers(),
             recording: RecordingSettings::default(),
             views: default_views(),
@@ -899,6 +1011,14 @@ impl AppSettings {
         v.plugin_deadline_ms = finite_or(v.plugin_deadline_ms, openvrx_filter::DEFAULT_DEADLINE_MS)
             .clamp(PLUGIN_DEADLINE_MS.0, PLUGIN_DEADLINE_MS.1);
 
+        let w = &mut self.source.wifi;
+        if !WIFI_RATES_MSPS.contains(&w.rate_msps) {
+            w.rate_msps = WifiSettings::default().rate_msps;
+        }
+        w.gain_db = w
+            .gain_db
+            .filter(|g| g.is_finite())
+            .map(|g| g.clamp(WIFI_GAIN_DB.0, WIFI_GAIN_DB.1));
         if self.receivers.is_empty() {
             self.receivers = default_receivers();
         }

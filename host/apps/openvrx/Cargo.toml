@@ -33,3 +33,5 @@ log = "0.4"
 [dev-dependencies]
 # The test plugin linked in, for the plugin preset's tests.
 openvrx-filter = { path = "../../crates/openvrx-filter", features = ["fixture"] }
+# Synthetic FM video for the Wi-Fi adapter chain's end-to-end test.
+openvrx-dsp = { path = "../../crates/openvrx-dsp", features = ["testsig"] }

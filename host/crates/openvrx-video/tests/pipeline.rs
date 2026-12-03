@@ -102,16 +102,11 @@ fn streaming_equals_field_mode() {
     }
 }
 
-#[test]
-fn rows_follow_arriving_lines() {
-    let std = VideoStandard::Pal;
+/// Largest number of frame rows the updated rows trail the newest line by.
+fn row_lag(cfg: &VideoConfig, std: VideoStandard) -> isize {
     let p = std.params();
     let (recs, _) = lines(std, 3);
-    let cfg = VideoConfig {
-        stream_batch_lines: 1,
-        ..VideoConfig::balanced(std)
-    };
-    let mut sp = VideoPipeline::new(&cfg);
+    let mut sp = VideoPipeline::new(cfg);
     let mut max_lag = 0isize;
     for r in &recs {
         let fl = r.field_line as isize;
@@ -129,9 +124,32 @@ fn rows_follow_arriving_lines() {
             max_lag = max_lag.max(newest_row - rows.end as isize);
         }
     }
+    max_lag
+}
+
+#[test]
+fn rows_follow_arriving_lines() {
+    let std = VideoStandard::Pal;
+    let cfg = |base: VideoConfig, chroma: bool| {
+        let mut c = VideoConfig {
+            stream_batch_lines: 1,
+            ..base
+        };
+        c.denoise.chroma_nr = chroma;
+        c
+    };
     // Comb (2 lines) + repair (2) + deinterlace (2) + denoise (1-2):
-    // under 20 frame rows, about 0.6 ms behind the newest line.
-    assert!(max_lag < 20, "row lag {max_lag}");
+    // under 14 frame rows, about 0.45 ms behind the newest line.
+    let base = row_lag(&cfg(VideoConfig::balanced(std), false), std);
+    assert!(base < 14, "row lag {base}");
+    // The chroma smoother's vertical pass looks 3 box half-widths ahead:
+    // Low latency caps it at 2 rows of sigma (6 rows more at most);
+    // Balanced on a clean signal (sigma 3) about 9 rows more (it grows to
+    // about 30 near threshold, where it pays most).
+    let low = row_lag(&cfg(VideoConfig::low_latency(std), true), std);
+    assert!(low <= base + 6, "low latency row lag {low} (without chroma smoothing {base})");
+    let bal = row_lag(&cfg(VideoConfig::balanced(std), true), std);
+    assert!(bal <= base + 9, "balanced row lag {bal} (without chroma smoothing {base})");
 }
 
 #[test]
@@ -167,3 +185,4 @@ fn config_serde_roundtrip() {
     let partial: VideoConfig = serde_json::from_str(r#"{"standard":"ntsc","deinterlace":"bob"}"#).unwrap();
     assert_eq!(partial.deinterlace, openvrx_video::DeinterlaceMethod::Bob);
 }
+

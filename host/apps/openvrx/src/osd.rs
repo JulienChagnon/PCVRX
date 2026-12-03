@@ -257,22 +257,31 @@ pub fn paint_view(p: &Painter, rect: Rect, o: &ViewOsd<'_>) {
         } else {
             Color32::LIGHT_GRAY
         };
-        line(
-            &format!(
-                "rx{} {} {} {} gain {} drop {}",
-                r.rx,
-                if r.freq_mhz == 0 {
-                    "ch on C5".to_string()
-                } else {
-                    crate::channels::label(r.freq_mhz)
-                },
-                fmt_sample_rate(r.sample_rate_hz),
-                fmt_byte_rate(r.usb_bytes_per_s),
-                if r.gain_on_c5 { "C5".to_string() } else { r.gain.to_string() },
-                drops
-            ),
-            c,
+        let gain = if !r.gain_text.is_empty() {
+            r.gain_text.clone()
+        } else if r.gain_on_c5 {
+            "C5".to_string()
+        } else {
+            r.gain.to_string()
+        };
+        let mut text = format!(
+            "rx{} {} {} {} gain {} drop {}",
+            r.rx,
+            if r.freq_mhz == 0 {
+                "ch on C5".to_string()
+            } else {
+                crate::channels::label(r.freq_mhz)
+            },
+            fmt_sample_rate(r.sample_rate_hz),
+            fmt_byte_rate(r.usb_bytes_per_s),
+            gain,
+            drops
         );
+        if !r.note.is_empty() {
+            text.push_str("  ");
+            text.push_str(&r.note);
+        }
+        line(&text, c);
     }
     if !s.pipeline.is_empty() {
         line(

@@ -28,3 +28,13 @@ Third-party code vendored as is:
 - [libfx2](https://github.com/whitequark/libfx2) (0BSD) in
   `firmware/fx2/third_party/libfx2`, commit
   `16cdf948a964dbc3506f42753a335db91b63a39b`.
+- [wifi-sdr](https://github.com/snokvist/wifi-sdr) (GPL-2.0-only) in
+  `host/wsdr/third_party/wifi-sdr`, commit
+  `f883aaf6497670708b474f601cbb1120e1446ff3`, with
+  [devourer](https://github.com/OpenIPC/devourer) (GPL-2.0-only) in
+  `host/wsdr/third_party/devourer`, commit
+  `aa669e87aee57629516e8daf8a09a2035e2151e2`, and
+  [libusb](https://github.com/libusb/libusb) (LGPL-2.1-or-later) v1.0.29 in
+  `host/wsdr/third_party/libusb`. They are built into `openvrx-wsdr`, a
+  separate GPL-2.0-only program that the app runs for the Wi-Fi adapter
+  source (`host/wsdr/README.md`); none of it is linked into OpenVRX.

@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Two antennas of one receiver, combined before the FM discriminator.
+//!
+//! For a receiver that samples two antennas with one clock and one LO (the
+//! RTL8812BU Wi-Fi adapter's paths A and B). Unlike [`crate::predetect`],
+//! which lines up independent receivers (unknown delay, clock and frequency
+//! offsets, a resampler on every branch), the two streams here only differ
+//! by a fixed skew and by each antenna's own gain, phase and noise:
+//!
+//! 1. Skew. The capture can show path B early by a fixed amount (wifi-sdr
+//!    measured about 146 ns on an 8812BU, 370 ns on an 8822C; other units
+//!    show none). A few samples of skew turn the antennas against each other
+//!    at the band edges and the sum gets worse than either antenna, so it is
+//!    measured all the time: the cross-correlation of A and B over
+//!    +-`max_skew_s`, its magnitude smoothed over many short windows (the
+//!    phase between the antennas moves with the quad, the magnitude peak
+//!    does not), the peak lag refined to a fraction of a sample by a
+//!    parabola. B is then delayed by that amount through an 8-tap windowed
+//!    sinc interpolator, A by the fixed latency that leaves room for it.
+//! 2. Weights, per block of `block_s`: maximal ratio, each antenna weighted
+//!    by sqrt(S)/N, and B turned into phase with A by the angle of their
+//!    cross-correlation. S and N of each antenna come from its own 2nd and
+//!    4th moments: an FM carrier has a constant envelope and Gaussian noise
+//!    does not (M2 = S + N, M4 = S^2 + 4 S N + 2 N^2, so S = sqrt(2 M2^2 -
+//!    M4)). That needs nothing to be known about either antenna's gain or
+//!    noise floor.
+//! 3. Continuity. A weight pair means the same turned by any common angle,
+//!    so each new pair is turned to lie nearest the one in use (an antenna
+//!    with no carrier has a random phase against the other and must not
+//!    turn the output), and the weights move in a straight line through
+//!    each block, so the discriminator never sees a phase step.
+//!
+//! Output sample `i` of every call is the input instant `i - latency()`; the
+//! stream is one output per input sample, also across [`TwoPath::gap`].
+
+use crate::RxDspConfig;
+use openvrx_core::{Complex32, LanePreset, SampleFormat};
+
+/// The DSP's configuration for an adapter stream at `fs` (complex samples
+/// in 10-bit units through `RxDsp::push_iq`; the lane format only states
+/// the rate). `invert`: the adapter's FM polarity is the other way round.
+pub fn adapter_dsp_config(base: &RxDspConfig, fs: f64, invert: bool) -> RxDspConfig {
+    let divider = (openvrx_core::lanes::C5_PLL_HZ / fs).round().max(1.0) as u32;
+    let mut c = base.clone();
+    c.sample_format = SampleFormat {
+        preset: None,
+        ..SampleFormat::from_preset(LanePreset::I8Q8, divider)
+    };
+    c.invert = invert;
+    // The off-ring sampling glitch counter is about the C5's lanes.
+    c.glitch.enabled = false;
+    c
+}
+
+/// Phase-continuous frequency shift by -f (content at +f moves to 0 Hz):
+/// the adapter's tuning grid leaves the channel `shift_hz` off its centre.
+#[derive(Default)]
+pub struct Shift {
+    phase: Complex32,
+    f_hz: f64,
+    step: Complex32,
+}
+
+impl Shift {
+    pub fn run(&mut self, x: &mut [Complex32], f_hz: f64, fs: f64) {
+        if self.phase.norm_sqr() == 0.0 {
+            self.phase = Complex32::new(1.0, 0.0);
+        }
+        if f_hz != self.f_hz || self.step.norm_sqr() == 0.0 {
+            self.f_hz = f_hz;
+            let w = -std::f64::consts::TAU * f_hz / fs;
+            self.step = Complex32::new(w.cos() as f32, w.sin() as f32);
+        }
+        if f_hz == 0.0 {
+            return;
+        }
+        for chunk in x.chunks_mut(1024) {
+            let mut p = self.phase;
+            for z in chunk.iter_mut() {
+                *z *= p;
+                p *= self.step;
+            }
+            // Renormalise against f32 drift once a chunk.
+            self.phase = p / p.norm();
+        }
+    }
+}
+
+/// Interpolator length (taps) for the fractional part of the skew.
+const TAPS: usize = 8;
+/// Samples per window of the skew search, taken every `SKEW_EVERY` blocks
+/// until the skew is settled, then every `SKEW_EVERY_SETTLED` (the skew is
+/// a property of the hardware; the search only watches it).
+const SKEW_WINDOW: usize = 256;
+const SKEW_EVERY: u32 = 2;
+const SKEW_EVERY_SETTLED: u32 = 32;
+/// Skew search windows before the first estimate is applied.
+const SKEW_WARMUP: u32 = 24;
+
+/// Settings.
+#[derive(Clone, Debug)]
+pub struct TwoPathConfig {
+    /// Weight update period (s). A fade on a moving quad at 5.8 GHz lasts
+    /// a few hundred microseconds.
+    pub block_s: f64,
+    /// Smoothing of the per-block moments (1 = none).
+    pub alpha: f64,
+    /// Largest skew searched, either way (s).
+    pub max_skew_s: f64,
+    /// Fixed skew (samples B leads A) instead of measuring it.
+    pub skew: Option<f32>,
+    /// SNR (linear) above which an antenna counts as clean: two clean
+    /// antennas are weighted alike, so the estimate's noise at high SNR does
+    /// not tilt the sum.
+    pub snr_cap: f64,
+    /// Smallest normalised correlation at the peak lag that moves the skew.
+    pub min_coherence: f32,
+}
+
+impl Default for TwoPathConfig {
+    fn default() -> Self {
+        TwoPathConfig {
+            block_s: 25.6e-6,
+            alpha: 0.25,
+            max_skew_s: 0.6e-6,
+            skew: None,
+            snr_cap: 1000.0,
+            min_coherence: 0.15,
+        }
+    }
+}
+
+/// What the combiner sees, for the OSD and status.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TwoPathStats {
+    /// Carrier-to-noise of each antenna over the sampled band (dB), as the
+    /// weights use it (smoothed over a few blocks).
+    pub snr_db: [f32; 2],
+    /// Weight magnitudes, the larger one 1.
+    pub weight: [f32; 2],
+    /// Skew applied (samples B leads A).
+    pub skew: f32,
+    /// The skew has been measured (or was fixed).
+    pub skew_settled: bool,
+    /// |correlation| of A and the aligned B over their powers (0..1).
+    pub coherence: f32,
+}
+
+/// The combiner (see the module notes).
+pub struct TwoPath {
+    cfg: TwoPathConfig,
+    fs: f64,
+    block: usize,
+    max_lag: usize,
+    /// Output latency (samples).
+    k: usize,
+    /// Input history, `2 k` samples, then the call's chunk.
+    xa: Vec<Complex32>,
+    xb: Vec<Complex32>,
+    // Skew applied: B delayed by skew_int + taps' fraction.
+    skew: f32,
+    skew_int: isize,
+    taps: [f32; TAPS],
+    frac: bool,
+    skew_settled: bool,
+    /// Normalised |correlation| per lag (-max_lag..=max_lag), smoothed.
+    lag_acc: Vec<f32>,
+    lag_n: u32,
+    blocks: u32,
+    // This block so far.
+    fill: usize,
+    s2: [f64; 2],
+    s4: [f64; 2],
+    sc: (f64, f64),
+    // Smoothed moments.
+    m2: [f64; 2],
+    m4: [f64; 2],
+    c: (f64, f64),
+    first: bool,
+    snr: [f64; 2],
+    /// Weights at the block's first sample, and their step per sample.
+    wa: Complex32,
+    wb: Complex32,
+    wa_step: Complex32,
+    wb_step: Complex32,
+}
+
+/// Windowed-sinc taps for the value at position `-frac` relative to tap
+/// 3 (taps at offsets +3..-4).
+fn interp_taps(frac: f32) -> [f32; TAPS] {
+    let mut t = [0f32; TAPS];
+    let half = TAPS as f64 / 2.0;
+    for (j, v) in t.iter_mut().enumerate() {
+        // Tap j reads sample m + 3 - j; the wanted point is m - frac.
+        let x = 3.0 - j as f64 + frac as f64;
+        let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+        // Blackman window over (-half, half).
+        let u = (x + half) / (2.0 * half);
+        let w = 0.42 - 0.5 * (std::f64::consts::TAU * u).cos() + 0.08 * (2.0 * std::f64::consts::TAU * u).cos();
+        *v = (sinc * w) as f32;
+    }
+    let s: f32 = t.iter().sum();
+    for v in t.iter_mut() {
+        *v /= s;
+    }
+    t
+}
+
+impl TwoPath {
+    pub fn new(fs: f64, cfg: TwoPathConfig) -> TwoPath {
+        let block = ((cfg.block_s * fs).round() as usize).max(64);
+        let max_lag = ((cfg.max_skew_s * fs).ceil() as usize).max(2);
+        let k = max_lag + TAPS / 2;
+        let mut t = TwoPath {
+            fs,
+            block,
+            max_lag,
+            k,
+            xa: vec![Complex32::new(0.0, 0.0); 2 * k],
+            xb: vec![Complex32::new(0.0, 0.0); 2 * k],
+            skew: 0.0,
+            skew_int: 0,
+            taps: interp_taps(0.0),
+            frac: false,
+            skew_settled: false,
+            lag_acc: vec![0.0; 2 * max_lag + 1],
+            lag_n: 0,
+            blocks: 0,
+            fill: 0,
+            s2: [0.0; 2],
+            s4: [0.0; 2],
+            sc: (0.0, 0.0),
+            m2: [0.0; 2],
+            m4: [0.0; 2],
+            c: (0.0, 0.0),
+            first: true,
+            snr: [0.0; 2],
+            wa: Complex32::new(1.0, 0.0),
+            wb: Complex32::new(0.0, 0.0),
+            wa_step: Complex32::new(0.0, 0.0),
+            wb_step: Complex32::new(0.0, 0.0),
+            cfg,
+        };
+        if let Some(s) = t.cfg.skew {
+            t.set_skew(s);
+            t.skew_settled = true;
+        }
+        t
+    }
+
+    /// Samples between an input instant and its output.
+    pub fn latency(&self) -> usize {
+        self.k
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.fs
+    }
+
+    fn set_skew(&mut self, s: f32) {
+        let s = s.clamp(-(self.max_lag as f32), self.max_lag as f32);
+        self.skew = s;
+        let i = s.floor();
+        self.skew_int = i as isize;
+        let f = s - i;
+        self.frac = f > 1e-3;
+        self.taps = interp_taps(f);
+    }
+
+    /// Samples lost on both antennas: the history is dropped (the caller
+    /// marks the same gap downstream); weights and skew are kept.
+    pub fn gap(&mut self) {
+        for z in self.xa.iter_mut().chain(self.xb.iter_mut()) {
+            *z = Complex32::new(0.0, 0.0);
+        }
+    }
+
+    pub fn stats(&self) -> TwoPathStats {
+        let gm = self.wa.norm().max(self.wb.norm()).max(1e-12);
+        let db = |s: f64| (10.0 * (s.min(1e4) + 1e-3).log10()) as f32;
+        let coh = (self.c.0.hypot(self.c.1) / (self.m2[0] * self.m2[1]).sqrt().max(1e-30)) as f32;
+        TwoPathStats {
+            snr_db: [db(self.snr[0]), db(self.snr[1])],
+            weight: [self.wa.norm() / gm, self.wb.norm() / gm],
+            skew: self.skew,
+            skew_settled: self.skew_settled,
+            coherence: coh.min(1.0),
+        }
+    }
+
+    /// Combines `a` and `b` (the same instants of each antenna, DC already
+    /// removed) into `out` (cleared first; same length).
+    pub fn process(&mut self, a: &[Complex32], b: &[Complex32], out: &mut Vec<Complex32>) {
+        assert_eq!(a.len(), b.len());
+        out.clear();
+        let h = 2 * self.k;
+        self.xa.truncate(h);
+        self.xb.truncate(h);
+        self.xa.extend_from_slice(a);
+        self.xb.extend_from_slice(b);
+        let n = a.len();
+        out.reserve(n);
+        let mut i = 0;
+        while i < n {
+            let m = (n - i).min(self.block - self.fill);
+            let every = if self.skew_settled { SKEW_EVERY_SETTLED } else { SKEW_EVERY };
+            if self.fill == 0 && self.cfg.skew.is_none() && self.blocks % every == 0 && m >= SKEW_WINDOW {
+                self.skew_search(h + i - self.k);
+            }
+            self.run_segment(h + i, m, out);
+            self.fill += m;
+            if self.fill == self.block {
+                self.block_done();
+            }
+            i += m;
+        }
+        // Keep the last h samples as the next call's history.
+        let len = self.xa.len();
+        self.xa.copy_within(len - h.., 0);
+        self.xb.copy_within(len - h.., 0);
+        self.xa.truncate(h);
+        self.xb.truncate(h);
+    }
+
+    /// Outputs for buffer positions p0..p0+m (each the instant p - k).
+    fn run_segment(&mut self, p0: usize, m: usize, out: &mut Vec<Complex32>) {
+        let k = self.k;
+        let (xa, xb) = (&self.xa, &self.xb);
+        let fill = self.fill as f32;
+        let wa0 = self.wa + self.wa_step * fill;
+        let wb0 = self.wb + self.wb_step * fill;
+        let (das, dbs) = (self.wa_step, self.wb_step);
+        let (mut p2a, mut p4a, mut p2b, mut p4b, mut cr, mut ci) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
+        // Taps reversed, to run forwards over B's window mb-4 ..= mb+3.
+        let mut rt = self.taps;
+        rt.reverse();
+        let a_run = &xa[p0 - k..p0 - k + m];
+        let b0 = (p0 as isize - k as isize - self.skew_int) as usize;
+        for j in 0..m {
+            let x = a_run[j];
+            let mb = b0 + j;
+            let y = if self.frac {
+                let win: &[Complex32; TAPS] = xb[mb - 4..mb + 4].try_into().expect("window");
+                let (mut re, mut im) = (0f32, 0f32);
+                for q in 0..TAPS {
+                    re += win[q].re * rt[q];
+                    im += win[q].im * rt[q];
+                }
+                Complex32::new(re, im)
+            } else {
+                xb[mb]
+            };
+            let pa = x.norm_sqr();
+            let pb = y.norm_sqr();
+            p2a += pa;
+            p4a += pa * pa;
+            p2b += pb;
+            p4b += pb * pb;
+            // a conj(b)
+            cr += x.re * y.re + x.im * y.im;
+            ci += x.im * y.re - x.re * y.im;
+            let jf = j as f32;
+            let wa = wa0 + das * jf;
+            let wb = wb0 + dbs * jf;
+            out.push(wa * x + wb * y);
+        }
+        self.s2[0] += p2a as f64;
+        self.s4[0] += p4a as f64;
+        self.s2[1] += p2b as f64;
+        self.s4[1] += p4b as f64;
+        self.sc.0 += cr as f64;
+        self.sc.1 += ci as f64;
+    }
+
+    /// One window of the skew search, ending the correlation at buffer
+    /// position `t0` (A's instant of the next output).
+    fn skew_search(&mut self, t0: usize) {
+        let ml = self.max_lag as isize;
+        let (xa, xb) = (&self.xa, &self.xb);
+        let (mut ea, mut eb) = (0f32, 0f32);
+        for j in 0..SKEW_WINDOW {
+            ea += xa[t0 + j].norm_sqr();
+            eb += xb[t0 + j].norm_sqr();
+        }
+        let norm = (ea * eb).sqrt();
+        if norm <= 0.0 {
+            return;
+        }
+        self.lag_n += 1;
+        let beta = (1.0 / self.lag_n as f32).max(1.0 / 128.0);
+        for (li, acc) in self.lag_acc.iter_mut().enumerate() {
+            let lag = li as isize - ml;
+            let (mut r, mut im) = (0f32, 0f32);
+            for j in 0..SKEW_WINDOW {
+                let x = xa[t0 + j];
+                let y = xb[((t0 + j) as isize - lag) as usize];
+                r += x.re * y.re + x.im * y.im;
+                im += x.im * y.re - x.re * y.im;
+            }
+            *acc += ((r.hypot(im) / norm) - *acc) * beta;
+        }
+        if self.lag_n < SKEW_WARMUP {
+            return;
+        }
+        let (pk, &top) = self
+            .lag_acc
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .expect("lags");
+        if top < self.cfg.min_coherence {
+            return;
+        }
+        let mut est = pk as f32 - ml as f32;
+        if pk > 0 && pk + 1 < self.lag_acc.len() {
+            let (l, c, r) = (self.lag_acc[pk - 1], top, self.lag_acc[pk + 1]);
+            let den = l - 2.0 * c + r;
+            if den < 0.0 {
+                est += (0.5 * (l - r) / den).clamp(-0.5, 0.5);
+            }
+        }
+        if !self.skew_settled || (est - self.skew).abs() > 0.1 {
+            self.set_skew(est);
+            self.skew_settled = true;
+        }
+    }
+
+    fn block_done(&mut self) {
+        self.blocks = self.blocks.wrapping_add(1);
+        let k = if self.first { 1.0 } else { self.cfg.alpha };
+        self.first = false;
+        let per = self.fill as f64;
+        let mut g = [0f64; 2];
+        for t in 0..2 {
+            self.m2[t] += k * (self.s2[t] / per - self.m2[t]);
+            self.m4[t] += k * (self.s4[t] / per - self.m4[t]);
+            let s = (2.0 * self.m2[t] * self.m2[t] - self.m4[t]).max(0.0).sqrt();
+            let nz = self.m2[t] - s;
+            self.snr[t] = if nz > 0.0 {
+                (s / nz).min(1e4)
+            } else if self.m2[t] > 0.0 {
+                1e4
+            } else {
+                0.0
+            };
+            let snr = self.snr[t].min(self.cfg.snr_cap);
+            // |w| = sqrt(S) / N, with S / N = snr and S + N = M2.
+            g[t] = if self.m2[t] > 0.0 { (snr * (1.0 + snr) / self.m2[t]).sqrt() } else { 0.0 };
+            self.s2[t] = 0.0;
+            self.s4[t] = 0.0;
+        }
+        self.c.0 += k * (self.sc.0 / per - self.c.0);
+        self.c.1 += k * (self.sc.1 / per - self.c.1);
+        self.sc = (0.0, 0.0);
+        let fill = self.fill as f32;
+        self.fill = 0;
+        // Where this block's weights ended, then where the next block goes.
+        self.wa += self.wa_step * fill;
+        self.wb += self.wb_step * fill;
+        let gm = g[0].max(g[1]);
+        let cm = self.c.0.hypot(self.c.1);
+        let (mut wa, mut wb) = (Complex32::new(1.0, 0.0), Complex32::new(0.0, 0.0));
+        if gm > 0.0 && cm > 0.0 {
+            wa = Complex32::new((g[0] / gm) as f32, 0.0);
+            // a conj(b) has the angle that turns b onto a.
+            wb = Complex32::new((g[1] / gm * self.c.0 / cm) as f32, (g[1] / gm * self.c.1 / cm) as f32);
+        }
+        // The same pair turned by the common angle nearest the pair in use.
+        let inner = self.wa.conj() * wa + self.wb.conj() * wb;
+        let mag = inner.norm();
+        if mag > 0.0 {
+            let rot = inner.conj() / mag;
+            wa *= rot;
+            wb *= rot;
+        }
+        let bl = self.block as f32;
+        self.wa_step = (wa - self.wa) / bl;
+        self.wb_step = (wb - self.wb) / bl;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testsig::{Rng, SigGen, SigSpec};
+    use openvrx_core::{LanePreset, SampleFormat};
+
+    /// FM video at `fs` on two antennas: B leads A by `lead` samples (a
+    /// multiple of 0.5: the generator runs at 2 fs), B `b_gain` of A's
+    /// amplitude and turned by 1 rad, independent white noise at `snr_db`
+    /// on A (same noise power on B). Returns (A, B, clean A).
+    fn two_antennas(fs: f64, n: usize, lead: f64, b_gain: f32, snr_db: f64) -> [Vec<Complex32>; 3] {
+        let mut gen = SigGen::new(SigSpec {
+            sample_format: SampleFormat::from_preset(LanePreset::I8Q8, (120e6 / fs).round() as u32),
+            blank_hz: -1.0e6,
+            ..SigSpec::default()
+        });
+        let c = gen.next(2 * n + 128);
+        let x2: Vec<Complex32> = c.clean_re.iter().zip(&c.clean_im).map(|(&r, &i)| Complex32::new(r, i)).collect();
+        let lead2 = (lead * 2.0).round() as isize;
+        let sigma = (10f64.powf(-snr_db / 10.0) / 2.0).sqrt() as f32;
+        let (mut ra, mut rb) = (Rng::new(5), Rng::new(6));
+        let rot = Complex32::from_polar(b_gain, 1.0);
+        let (mut a, mut b, mut s) = (Vec::new(), Vec::new(), Vec::new());
+        for k in 0..n {
+            let i = 2 * k as isize + 64;
+            let sa = x2[i as usize];
+            let sb = x2[(i + lead2) as usize] * rot;
+            let na = Complex32::new(ra.gauss() as f32, ra.gauss() as f32) * sigma;
+            let nb = Complex32::new(rb.gauss() as f32, rb.gauss() as f32) * sigma;
+            a.push(sa + na);
+            b.push(sb + nb);
+            s.push(sa);
+        }
+        [a, b, s]
+    }
+
+    /// SNR (dB) of `y` against the reference `s` (best complex scale).
+    fn snr_against(y: &[Complex32], s: &[Complex32]) -> f64 {
+        let (mut yr, mut yi, mut ss, mut yy) = (0f64, 0f64, 0f64, 0f64);
+        for (&y, &s) in y.iter().zip(s) {
+            let (a, b, c, d) = (y.re as f64, y.im as f64, s.re as f64, s.im as f64);
+            // y conj(s)
+            yr += a * c + b * d;
+            yi += b * c - a * d;
+            ss += c * c + d * d;
+            yy += a * a + b * b;
+        }
+        let sig = (yr * yr + yi * yi) / ss;
+        10.0 * (sig / (yy - sig)).log10()
+    }
+
+    fn combine(fs: f64, a: &[Complex32], b: &[Complex32], cfg: TwoPathConfig) -> (Vec<Complex32>, TwoPathStats, usize) {
+        let mut t = TwoPath::new(fs, cfg);
+        let mut out = Vec::new();
+        let mut all = Vec::new();
+        for (ca, cb) in a.chunks(8192).zip(b.chunks(8192)) {
+            t.process(ca, cb, &mut out);
+            all.extend_from_slice(&out);
+        }
+        (all, t.stats(), t.latency())
+    }
+
+    #[test]
+    fn measures_the_skew_and_gains_what_maximal_ratio_promises() {
+        let fs = 20e6;
+        let n = 400_000;
+        for lead in [2.5, -1.0, 0.0] {
+            let [a, b, s] = two_antennas(fs, n, lead, 0.63, 6.0);
+            let (y, st, lat) = combine(fs, &a, &b, TwoPathConfig::default());
+            let (y0, _, _) = combine(fs, &a, &b, TwoPathConfig { skew: Some(0.0), ..TwoPathConfig::default() });
+            // Skip the first 50 ms (skew warm-up, smoothing).
+            let from = 1_000_000.min(n / 4);
+            let snr_a = snr_against(&a[from..], &s[from..]);
+            let snr_c = snr_against(&y[from + lat..], &s[from..n - lat]);
+            let snr_0 = snr_against(&y0[from + lat..], &s[from..n - lat]);
+            eprintln!(
+                "lead {lead}: skew {:.2} coherence {:.2} snr A {:.2} B {:.2} dB w {:?}; SNR A {snr_a:.2} combined {snr_c:.2} unaligned {snr_0:.2}",
+                st.skew, st.coherence, st.snr_db[0], st.snr_db[1], st.weight
+            );
+            assert!(st.skew_settled);
+            assert!((st.skew - lead as f32).abs() < 0.2, "skew {} for {lead}", st.skew);
+            // Maximal ratio: 1 + 0.63^2 = +1.46 dB over A alone.
+            assert!(snr_c > snr_a + 1.1, "combined {snr_c:.2} vs A {snr_a:.2}");
+            if lead != 0.0 {
+                assert!(snr_c > snr_0 + 0.5, "alignment gained nothing: {snr_c:.2} vs {snr_0:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_antenna_without_signal_is_ignored() {
+        let fs = 20e6;
+        let n = 200_000;
+        let [a, b, s] = two_antennas(fs, n, 2.5, 0.0, 10.0);
+        let (y, st, lat) = combine(fs, &a, &b, TwoPathConfig::default());
+        let from = n / 4;
+        let snr_a = snr_against(&a[from..], &s[from..]);
+        let snr_c = snr_against(&y[from + lat..], &s[from..n - lat]);
+        eprintln!("dead B: w {:?} SNR A {snr_a:.2} combined {snr_c:.2}", st.weight);
+        assert!(st.weight[1] < 0.2, "{:?}", st.weight);
+        assert!(snr_c > snr_a - 0.5, "combined {snr_c:.2} vs A {snr_a:.2}");
+    }
+
+    #[test]
+    fn interpolator_is_exact_at_zero_and_symmetric_at_half() {
+        let t = interp_taps(0.0);
+        assert!((t[3] - 1.0).abs() < 1e-6 && t.iter().enumerate().all(|(j, v)| j == 3 || v.abs() < 1e-6));
+        let h = interp_taps(0.5);
+        for j in 0..TAPS {
+            assert!((h[j] - h[TAPS - 1 - j]).abs() < 1e-6, "{h:?}");
+        }
+    }
+}

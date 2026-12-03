@@ -931,13 +931,17 @@ mod tests {
         }
         p.publish(&fields[3], up(0..h / 2, false));
         let mut st = UploadStaging::default();
-        ex.take(&mut st).unwrap();
-        assert_eq!(st.history_count, 3);
-
         let filter = LiveFilter::from_json(FILTER_FIELDS).unwrap();
         let mut gpu = VideoGpu::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
         gpu.set_filter(Some(&filter));
         gpu.set_view_filter(0, true);
+        // As the app does: the take that ends field 2 is uploaded on its own
+        // (with the history); the half of field 3 published before it was
+        // held and comes with the next take, uploaded after.
+        ex.take(&mut st).unwrap();
+        gpu.upload(0, &st);
+        ex.take(&mut st).unwrap();
+        assert_eq!(st.history_count, 3);
         gpu.upload(0, &st);
         let pl = gpu.views[0].planes.as_ref().unwrap();
         let f = pl.filt.as_ref().unwrap();

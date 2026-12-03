@@ -17,7 +17,7 @@ use crate::menu::{Menu, MenuPick, RowState};
 use crate::osd::{fmt_latency, paint_global, paint_view, ViewOsd};
 use crate::present::{choose_present_mode, mode_name, PresentScheduler};
 use crate::settings::{
-    AppSettings, ControlMode, PresentTrigger, SettingsStore, TestPattern, ViewLayout, ViewSource, VIEW_SLOTS,
+    AppSettings, ControlMode, PresentTrigger, SignalSource, SettingsStore, TestPattern, ViewLayout, ViewSource, VIEW_SLOTS,
 };
 use crate::source::{DirtyRows, FrameSource, SourceStatus, UploadStaging, Waker};
 use crate::stats::{LatencyStats, RateMeter, Summary};
@@ -413,6 +413,12 @@ impl OpenvrxApp {
                 }
                 v.pending_ns = v.pending_ns.max(info.newest_line_ns);
                 self.scheduler.on_update(&info, now);
+                // A finished field is uploaded and presented alone: the next
+                // field's rows (held back by the exchange) wait for the next
+                // poll, so they cannot overwrite the top of this field first.
+                if info.fields_completed > 0 {
+                    break;
+                }
             }
         }
     }
@@ -503,7 +509,7 @@ impl OpenvrxApp {
                 }
             }
             Action::ChannelDown | Action::ChannelUp
-                if self.settings.receivers.first().map(|r| r.control) == Some(ControlMode::Fx2Only) =>
+                if self.channel_on_c5() =>
             {
                 self.note("FX2-only mode: the channel is set on the C5 (tools/c5cmd.py ... \"tune MHZ\" save)");
             }
@@ -552,12 +558,29 @@ impl OpenvrxApp {
     /// tuned over its console in the background and the label follows once it
     /// answers. With the C5 console mode the backend pushes the change itself.
     fn tune(&mut self, mhz: u32) {
-        let fx2_only = self.settings.receivers.first().map(|r| r.control) == Some(ControlMode::Fx2Only);
-        if fx2_only {
+        if self.channel_on_c5() {
             self.menu.start_tune(mhz);
         } else {
             self.set_receivers_mhz(mhz);
         }
+    }
+
+    /// FX2-only receivers: the channel lives on the C5, which the app can
+    /// reach only over its console. The Wi-Fi adapter tunes through the
+    /// backend like the C5 console mode.
+    fn channel_on_c5(&self) -> bool {
+        self.settings.source.kind == SignalSource::Fx2C5
+            && self.settings.receivers.first().map(|r| r.control) == Some(ControlMode::Fx2Only)
+    }
+
+    /// Switches the signal source; the settings diff reopens the views on
+    /// the new hardware.
+    fn set_source(&mut self, s: SignalSource) {
+        if !self.backend_status.live {
+            self.note("the signal source applies to the live backend (start with --source live)");
+        }
+        self.settings.source.kind = s;
+        self.note(format!("signal source: {}", s.name()));
     }
 
     fn set_receivers_mhz(&mut self, mhz: u32) {
@@ -604,6 +627,7 @@ impl OpenvrxApp {
         let st = self.live_summary();
         let status = crate::menu::MenuStatus {
             mhz: self.current_mhz(),
+            source: self.settings.source.kind,
             preset,
             preset_note: self.preset_note(),
             lock: st.lock,
@@ -615,6 +639,7 @@ impl OpenvrxApp {
                 MenuPick::Act(a) => self.act(ctx, a),
                 MenuPick::Tune(f) => self.tune(f),
                 MenuPick::Preset(p) => self.set_preset(p, p.index() as i32 - preset.index() as i32),
+                MenuPick::Source(s) => self.set_source(s),
             }
         }
     }

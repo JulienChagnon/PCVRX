@@ -80,7 +80,13 @@ impl VideoConfig {
             repair_enabled: true,
             repair: RepairConfig::default(),
             deinterlace: DeinterlaceMethod::EdgeDirectedMA,
-            denoise: DenoiseConfig::off(),
+            // Chroma smoothing only; the vertical part capped at a sigma of
+            // 2 rows (at most 6 rows, 0.2 ms, of lookahead).
+            denoise: DenoiseConfig {
+                chroma_nr: true,
+                chroma_v_max: 2.0,
+                ..DenoiseConfig::off()
+            },
             streaming: true,
             stream_batch_lines: 8,
             parallel: true,
@@ -97,6 +103,7 @@ impl VideoConfig {
                 temporal: TemporalMode::Recursive,
                 luma_strength: 0.5,
                 chroma_strength: 0.7,
+                chroma_nr: true,
                 ..DenoiseConfig::default()
             },
             ..VideoConfig::low_latency(standard)
@@ -116,6 +123,7 @@ impl VideoConfig {
                 temporal: TemporalMode::MotionCompensated,
                 luma_strength: 0.7,
                 chroma_strength: 0.85,
+                chroma_nr: true,
                 ..DenoiseConfig::default()
             },
             // Too heavy for one thread: larger batches spread over workers
@@ -692,6 +700,9 @@ fn pipeline_name(cfg: &VideoConfig, color: &ColorDecoder) -> String {
         TemporalMode::Off => {}
         TemporalMode::Recursive => name.push_str("+tnr"),
         TemporalMode::MotionCompensated => name.push_str("+mctnr"),
+    }
+    if cfg.denoise.chroma_nr {
+        name.push_str("+cnr");
     }
     if cfg.denoise.spatial > 0.0 {
         name.push_str("+snr");
