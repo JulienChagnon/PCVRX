@@ -590,7 +590,7 @@ impl Recorder {
         self.next_byte += banks * n * 2;
     }
 
-    fn bank(&mut self, tap: &RecTap, bank: &WsdrBank, a: &[Complex32], b: &[Complex32]) {
+    fn bank(&mut self, tap: &RecTap, bank: &BankMeta, a: &[Complex32], b: &[Complex32]) {
         let n = a.len() as u64;
         let first_byte = self.next_byte;
         self.next_byte += 2 * n;
@@ -648,6 +648,114 @@ impl Recorder {
             // Its events went with it: state the gains and shift again.
             self.qz.iter_mut().for_each(rec::Quantizer::reset);
             self.shift_hz = None;
+        }
+    }
+}
+
+/// What a recording needs of a bank besides its samples.
+#[derive(Clone, Copy, Debug)]
+struct BankMeta {
+    seq: u64,
+    host_ns: u64,
+    shift_hz: f64,
+    centre_hz: f64,
+}
+
+impl BankMeta {
+    fn of(b: &WsdrBank) -> BankMeta {
+        BankMeta { seq: b.seq, host_ns: b.host_ns, shift_hz: b.shift_hz, centre_hz: b.centre_hz }
+    }
+}
+
+/// What the front end hands the recording thread, in stream order.
+enum RecIn {
+    /// `skip` banks of `n` samples left out first (stream gaps, restarts,
+    /// or banks this queue had no room for), then this bank's antennas.
+    Bank { meta: BankMeta, skip: u64, a: Vec<Complex32>, b: Vec<Complex32> },
+    /// The recording ended (the next bank starts a new one).
+    Off,
+}
+
+/// Banks in flight to the recording thread (about 0.1 s at 40 MS/s). Full:
+/// the bank is left out of the recording (a gap in the file), the live
+/// picture never waits for the recording.
+const REC_QUEUE: usize = 64;
+
+/// The recording's packing (8 bits per I and Q, both antennas: 80 M values
+/// a second at 40 MS/s) on its own thread: on the front end's thread it
+/// pushed that thread past real time and the reader dropped banks (red
+/// bands on screen while recording).
+fn rec_loop(rx: crossbeam_channel::Receiver<RecIn>, tap: Arc<RecTap>) {
+    let mut rec = Recorder::default();
+    while let Ok(m) = rx.recv() {
+        match m {
+            RecIn::Bank { meta, skip, a, b } => {
+                if skip > 0 {
+                    rec.skip(skip, a.len() as u64);
+                }
+                rec.bank(&tap, &meta, &a, &b);
+            }
+            RecIn::Off => rec.on = false,
+        }
+    }
+}
+
+/// The front end's side of the recording thread.
+struct RecFeed {
+    tx: Option<crossbeam_channel::Sender<RecIn>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// A recording was open at the last bank.
+    open: bool,
+    /// Banks to leave out before the next one sent.
+    skip: u64,
+}
+
+impl RecFeed {
+    fn new(tap: Arc<RecTap>) -> RecFeed {
+        let (tx, rx) = crossbeam_channel::bounded(REC_QUEUE);
+        let thread = std::thread::Builder::new()
+            .name("openvrx-wifi-rec".into())
+            .spawn(move || rec_loop(rx, tap))
+            .map_err(|e| log::error!("Wi-Fi recording thread: {e}"))
+            .ok();
+        RecFeed { tx: thread.is_some().then_some(tx), thread, open: false, skip: 0 }
+    }
+
+    /// `banks` banks that will not come (only counted while recording).
+    fn skip(&mut self, banks: u64) {
+        if self.open {
+            self.skip += banks;
+        }
+    }
+
+    fn bank(&mut self, tap: &RecTap, bank: &WsdrBank, a: &[Complex32], b: &[Complex32]) {
+        let Some(tx) = &self.tx else { return };
+        let open = tap.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !open {
+            if self.open {
+                self.open = false;
+                self.skip = 0;
+                let _ = tx.send(RecIn::Off);
+            }
+            return;
+        }
+        self.open = true;
+        let m = RecIn::Bank { meta: BankMeta::of(bank), skip: self.skip, a: a.to_vec(), b: b.to_vec() };
+        match tx.try_send(m) {
+            Ok(()) => self.skip = 0,
+            Err(_) => {
+                self.skip += 1;
+                tap.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for RecFeed {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -761,7 +869,7 @@ fn front_loop(
     let mut run: Option<Run> = None;
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut last_stats = 0u64;
-    let mut rec = Recorder::default();
+    let mut rec = RecFeed::new(Arc::clone(&tap));
     while !stop.load(Ordering::Relaxed) {
         let bank = match banks.recv_timeout(Duration::from_millis(100)) {
             Ok(b) => b,
@@ -785,7 +893,7 @@ fn front_loop(
         if rebuild || run.as_ref().is_some_and(|r| r.gen != bank.gen || r.mode != mode) {
             // A new run of the stream: a break in the recording too.
             if run.is_some() {
-                rec.skip(1, n);
+                rec.skip(1);
             }
             run = Some(Run::new(&bank, mode));
             if tx.send(Front::Start { fs: bank.fs, rebuild }).is_err() {
@@ -798,7 +906,7 @@ fn front_loop(
         if bank.seq > r.next_seq {
             let lost = bank.seq - r.next_seq;
             r.comb.gap();
-            rec.skip(lost, n);
+            rec.skip(lost);
             if tx.send(Front::Gap(lost * n)).is_err() {
                 return;
             }

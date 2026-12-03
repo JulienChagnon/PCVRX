@@ -594,11 +594,14 @@ pub mod rec {
                 }
             }
             let g = self.gain().unwrap_or(1.0) * 0.25;
-            out.reserve(2 * x.len());
-            for z in x {
-                let q = |v: f32| (v * g).floor().clamp(-128.0, 127.0) as i8 as u8;
-                out.push(q(z.im));
-                out.push(q(z.re));
+            // Into a sized slice, no push per byte: this runs on 80 M values
+            // a second at 40 MS/s and the loop vectorises this way.
+            let start = out.len();
+            out.resize(start + 2 * x.len(), 0);
+            let q = |v: f32| (v * g).floor().clamp(-128.0, 127.0) as i8 as u8;
+            for (w, z) in out[start..].chunks_exact_mut(2).zip(x) {
+                w[0] = q(z.im);
+                w[1] = q(z.re);
             }
             changed.map(|l| (l as f32).exp2())
         }
