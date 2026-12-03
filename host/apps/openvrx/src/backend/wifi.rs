@@ -101,11 +101,25 @@ impl LevelMeter {
 /// above zero. This keeps the stronger antenna's RMS in a band below full
 /// scale with fixed gains, which the 8812BU applies without restarting
 /// the stream; clipping takes the gain down at once.
+///
+/// A real FPV signal has a large crest factor (fades, multipath, Wi-Fi
+/// bursts in the 20/40 MHz capture), so the RMS that is "weak" and the gain
+/// at which the odd peak reaches the rails can be only a few dB apart. A
+/// plain band loop then cycles between them several times a second, and
+/// every change is a level step in the picture. So clipping also sets a
+/// ceiling just under the gain that clipped; the loop does not climb past
+/// it, and the ceiling relaxes slowly (the quad may have moved away).
 #[derive(Clone, Debug)]
 pub struct GainLoop {
     /// Gain asked for last.
     pub gain_db: f32,
     pub max_db: f32,
+    /// Highest gain allowed to climb to (lowered by clipping).
+    ceiling_db: f32,
+    /// Signal time seen by the loop (s), from the meters' sample counts.
+    t: f64,
+    /// When the gain last went up (s, on `t`).
+    last_up: f64,
 }
 
 /// Gain the bridge starts at under the gain loop.
@@ -114,14 +128,25 @@ pub const AGC_START_DB: f32 = 30.0;
 impl GainLoop {
     /// Complex RMS kept between these (10-bit units): an FM carrier's I and
     /// Q peak at its RMS, so HI leaves room for noise and fades upward.
-    const LO: f64 = 120.0;
+    const LO: f64 = 80.0;
     const HI: f64 = 300.0;
-    const TARGET: f64 = 200.0;
+    const TARGET: f64 = 160.0;
     /// Data needed at one gain before deciding (s).
     const WINDOW_S: f64 = 0.04;
+    /// Share of samples at the rails that takes the gain down: a few
+    /// isolated peaks cost a click or two, not worth a level step.
+    const RAIL_SOME: f64 = 1e-3;
+    const RAIL_MANY: f64 = 0.01;
+    /// The ceiling sits this far under a gain that clipped, and relaxes
+    /// upward at this rate.
+    const CEILING_MARGIN_DB: f32 = 2.0;
+    const CEILING_RELAX_DB_PER_S: f64 = 0.5;
+    /// Upward steps: at most this big, at most this often.
+    const UP_MAX_DB: f64 = 3.0;
+    const UP_EVERY_S: f64 = 0.25;
 
     pub fn new(gain_db: f32, max_db: f32) -> GainLoop {
-        GainLoop { gain_db, max_db }
+        GainLoop { gain_db, max_db, ceiling_db: max_db, t: 0.0, last_up: f64::NEG_INFINITY }
     }
 
     /// The next gain for what `m` saw, or None to keep it. `m` must hold
@@ -131,25 +156,39 @@ impl GainLoop {
         if (m.gain_db - self.gain_db).abs() > 0.6 || (m.samples as f64) < Self::WINDOW_S * fs {
             return None;
         }
+        let dt = m.samples as f64 / fs;
+        self.t += dt;
+        self.ceiling_db = (self.ceiling_db as f64 + Self::CEILING_RELAX_DB_PER_S * dt).min(self.max_db as f64) as f32;
         let rail = m.rail as f64 / (m.samples as f64 * paths.max(1) as f64);
         let rms = (0..paths.clamp(1, 2))
             .map(|k| (m.power[k] / m.samples as f64).sqrt())
             .fold(0.0, f64::max)
             .max(1e-3);
-        let delta = if rail > 0.01 {
+        let clipped = rail > Self::RAIL_SOME;
+        if clipped {
+            self.ceiling_db = (self.gain_db - Self::CEILING_MARGIN_DB).max(0.0);
+        }
+        let delta = if rail > Self::RAIL_MANY {
             -10.0
-        } else if rail > 1e-4 {
-            -4.0
+        } else if clipped {
+            -3.0
         } else if rms > Self::HI {
             -(20.0 * (rms / Self::TARGET).log10()).max(1.0)
         } else if rms < Self::LO {
-            (20.0 * (Self::TARGET / rms).log10()).min(6.0)
+            if self.t - self.last_up < Self::UP_EVERY_S {
+                return None;
+            }
+            let room = (self.ceiling_db - self.gain_db) as f64;
+            (20.0 * (Self::TARGET / rms).log10()).min(Self::UP_MAX_DB).min(room)
         } else {
             return None;
         };
         let next = (self.gain_db as f64 + delta).clamp(0.0, self.max_db as f64) as f32;
         if (next - self.gain_db).abs() < 0.9 {
             return None;
+        }
+        if next > self.gain_db {
+            self.last_up = self.t;
         }
         self.gain_db = next;
         Some(next)
@@ -1036,13 +1075,47 @@ mod tests {
         assert_eq!(g.step(&meter_at(20.0, 200.0, n), fs, 2), None);
         // Loud but not clipping: down to the target.
         let down = g.step(&meter_at(20.0, 400.0, n), fs, 2).unwrap();
-        assert!((down - 14.0).abs() < 0.1, "{down}");
-        // Weak (far away): up, at most 6 dB a step, never past the maximum.
-        let mut far = GainLoop::new(46.0, 49.0);
-        assert_eq!(far.step(&meter_at(46.0, 3.0, n), fs, 2), Some(49.0));
+        assert!((down - 12.0).abs() < 0.1, "{down}");
+        // Weak (far away): up, at most 3 dB a step, never past the maximum.
+        let mut far = GainLoop::new(47.0, 49.0);
+        assert_eq!(far.step(&meter_at(47.0, 3.0, n), fs, 2), Some(49.0));
         assert_eq!(far.step(&meter_at(49.0, 3.0, n), fs, 2), None);
         let mut weak = GainLoop::new(30.0, 49.0);
-        assert_eq!(weak.step(&meter_at(30.0, 20.0, n), fs, 2), Some(36.0));
+        assert_eq!(weak.step(&meter_at(30.0, 20.0, n), fs, 2), Some(33.0));
+        // Not again before UP_EVERY_S of signal.
+        assert_eq!(weak.step(&meter_at(33.0, 28.0, n), fs, 2), None);
+    }
+
+    /// The walk of 2026-12-02 evening: weak by RMS at 40 dB, the odd peak at
+    /// the rails from 43 dB. The loop used to cycle 37..49 dB several times
+    /// a second; it must settle under the clipping gain and stay there.
+    #[test]
+    fn gain_loop_settles_when_peaks_clip_below_the_rms_target() {
+        let fs = 20e6;
+        let n = (0.05 * fs) as u64;
+        let meter = |g: f32| {
+            let rms = 70.0 * 10f64.powf((g as f64 - 40.0) / 20.0);
+            let rail_share = if g > 43.0 { 0.004 } else { 0.0 };
+            LevelMeter {
+                gain_db: g,
+                samples: n,
+                rail: (rail_share * 2.0 * n as f64) as u64,
+                power: [rms * rms * n as f64; 2],
+            }
+        };
+        let mut g = GainLoop::new(30.0, 49.4);
+        let mut changes = Vec::new();
+        for k in 0..400 {
+            // 20 s at one look per 50 ms.
+            let at = g.gain_db;
+            if let Some(next) = g.step(&meter(at), fs, 2) {
+                changes.push((k, next));
+            }
+        }
+        let late: Vec<_> = changes.iter().filter(|(k, _)| *k >= 40).collect();
+        // The ceiling relaxes 0.5 dB/s, so a retry about every 10 s at most.
+        assert!(late.len() <= 6, "still hunting: {changes:?}");
+        assert!(g.gain_db <= 43.0, "ended at {} dB", g.gain_db);
     }
 
     #[test]
