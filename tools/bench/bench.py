@@ -66,7 +66,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = ".exe" if platform.system() == "Windows" else ""
 DEFAULT_CLI = os.path.join(ROOT, "host", "target", "main", "release", "openvrx-cli" + EXE)
-DEFAULT_APP = os.path.join(ROOT, "host", "target", "main", "release", "openvrx" + EXE)
+DEFAULT_APP = os.path.join(ROOT, "host", "target", "main", "release", "pcvrx" + EXE)
 
 # Attenuator press and gap (ms), sent to att_ctl at the start of every run:
 # the AW8637 has missed every press of a sweep at 60, 150 and 400 ms, and

@@ -12,7 +12,7 @@ param([switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $hostDir = Join-Path $repo 'host'
-$exe = Join-Path $hostDir 'target\release\openvrx.exe'
+$exe = Join-Path $hostDir 'target\release\pcvrx.exe'
 
 if (-not $NoBuild) {
     . (Join-Path $repo 'tools\env.ps1') | Out-Null

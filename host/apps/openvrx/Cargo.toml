@@ -1,12 +1,12 @@
 [package]
 name = "openvrx"
-description = "OpenVRX live receiver app: low-latency wgpu display, OSD, controls, recording"
+description = "PCVRX live receiver app: low-latency wgpu display, OSD, controls, recording"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "openvrx"
+name = "pcvrx"
 path = "src/main.rs"
 
 [dependencies]

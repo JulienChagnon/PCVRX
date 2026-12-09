@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! OpenVRX live receiver app.
+//! PCVRX live receiver app.
 
 mod app;
 mod backend;
@@ -104,7 +104,7 @@ fn main() -> ExitCode {
     let d = &s.display;
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("OpenVRX")
+            .with_title("PCVRX")
             .with_inner_size([1280.0, 800.0])
             .with_fullscreen(d.effective().fullscreen),
         ..Default::default()
@@ -132,7 +132,7 @@ fn main() -> ExitCode {
     let compare = args.compare;
     let bench_control = args.bench_control;
     let result = eframe::run_native(
-        "OpenVRX",
+        "PCVRX",
         options,
         Box::new(move |cc| {
             let start = move |waker| match source {

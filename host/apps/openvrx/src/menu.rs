@@ -243,7 +243,7 @@ impl Menu {
 
     fn header(&self, ui: &mut egui::Ui, st: &MenuStatus) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("OpenVRX").size(theme::SIZE_TITLE).color(TEXT));
+            ui.label(RichText::new("PCVRX").size(theme::SIZE_TITLE).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = match &self.tuning {
                     Some((m, _)) => (format!("tuning {}", channels::label(*m)), DIM),

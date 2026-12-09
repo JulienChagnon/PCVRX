@@ -28,30 +28,30 @@ jobs:
         run: |
           test -s firmware/fx2/prebuilt/openvrx-fx2.ihx
           cargo build --manifest-path host/Cargo.toml --locked --release -p openvrx
-          mkdir OpenVRX
-          cp LICENSE CREDITS.md OpenVRX/
+          mkdir PCVRX
+          cp LICENSE CREDITS.md PCVRX/
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Copy-Item host/target/release/openvrx.exe OpenVRX
-          ./OpenVRX/openvrx.exe --help
+          Copy-Item host/target/release/pcvrx.exe PCVRX
+          ./PCVRX/pcvrx.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive OpenVRX OpenVRX-Windows-x86_64.zip
+          Compress-Archive PCVRX PCVRX-Windows-x86_64.zip
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |
           cmake -S host/wsdr -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 3
-          cp host/target/release/openvrx build/openvrx-wsdr host/wsdr/setup-linux.sh OpenVRX/
-          cp host/wsdr/LICENSE OpenVRX/LICENSE-wsdr
-          cp host/wsdr/third_party/libusb/COPYING OpenVRX/LICENSE-libusb
-          ./OpenVRX/openvrx --help
-          tar czf OpenVRX-Linux-x86_64.tar.gz OpenVRX
+          cp host/target/release/pcvrx build/openvrx-wsdr host/wsdr/setup-linux.sh PCVRX/
+          cp host/wsdr/LICENSE PCVRX/LICENSE-wsdr
+          cp host/wsdr/third_party/libusb/COPYING PCVRX/LICENSE-libusb
+          ./PCVRX/pcvrx --help
+          tar czf PCVRX-Linux-x86_64.tar.gz PCVRX
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ runner.os }}
           path: |
-            OpenVRX-*.zip
-            OpenVRX-*.tar.gz
+            PCVRX-*.zip
+            PCVRX-*.tar.gz
           if-no-files-found: error

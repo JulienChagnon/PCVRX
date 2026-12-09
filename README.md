@@ -1,6 +1,6 @@
-# OpenVRX
+# PCVRX
 
-OpenVRX is an analog 5.8 GHz FPV video receiver where the PC does the
+PCVRX is an analog 5.8 GHz FPV video receiver where the PC does the
 decoding. An ESP32-C5 acts as the radio: it tunes the channel and streams its
 raw I/Q samples, plus a sample clock, over a few GPIO lanes into a cheap
 FX2LP (CY7C68013A) USB board. The PC demodulates the FM video, recovers sync,
@@ -8,7 +8,7 @@ decodes colour, combines several receivers when you have them, cleans up the
 picture and shows it on the laptop screen or on Fat Shark HD3 goggles over
 HDMI.
 
-OpenVRX is based on [C5VRX](https://github.com/Twotoz/C5VRX) by Twotoz and
+PCVRX is based on [C5VRX](https://github.com/Twotoz/C5VRX) by Twotoz and
 the C5VRX contributors, which showed that the C5's modem diagnostic bus can
 carry receiver I/Q and turned that into a working receiver. See
 [CREDITS.md](CREDITS.md) for what was adapted. The C5VRX site,
@@ -55,7 +55,7 @@ boards and the app, is in [docs/USAGE.md](docs/USAGE.md). The short version:
     python tools\c5cmd.py COM9 "tune 5880" "lanes 4x4top" "clk 9" save
 
     # run with only the FX2 on USB
-    host\target\release\openvrx.exe --lanes 4x4top --clk 9 --mhz 5880
+    host\target\release\pcvrx.exe --lanes 4x4top --clk 9 --mhz 5880
 
 ## License
 

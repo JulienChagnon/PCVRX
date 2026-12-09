@@ -41,9 +41,9 @@ pub enum LayoutArg {
     Four,
 }
 
-/// OpenVRX live receiver.
+/// PCVRX live receiver.
 #[derive(Debug, Parser)]
-#[command(name = "openvrx", version, about)]
+#[command(name = "pcvrx", version, about)]
 pub struct Args {
     /// Start fullscreen.
     #[arg(long)]

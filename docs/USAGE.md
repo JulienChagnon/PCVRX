@@ -11,7 +11,7 @@ Built programs land in `host\target\main\release\` (the app) and
 
 ## The receiver app
 
-    & "D:\SOFTWARE DEV\OpenVRX\host\target\main\release\openvrx.exe" --lanes 4x4top --clk 9 --mhz 5880
+    & "D:\SOFTWARE DEV\OpenVRX\host\target\main\release\pcvrx.exe" --lanes 4x4top --clk 9 --mhz 5880
 
 Only the FX2 goes on the PC's USB (FX2-only, the default). The C5 runs on
 its own power with the settings it saved, so tell the app what those are:
