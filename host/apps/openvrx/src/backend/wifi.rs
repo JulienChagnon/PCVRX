@@ -407,7 +407,11 @@ fn bridge_path(s: &WifiSettings) -> Result<PathBuf, String> {
         return Ok(p.clone());
     }
     find_bridge().ok_or_else(|| {
-        "the Wi-Fi adapter bridge (openvrx-wsdr) is not built: cmake -S host/wsdr -B host/wsdr/build && cmake --build host/wsdr/build -j 4".into()
+        if cfg!(target_os = "windows") {
+            "The Wi-Fi adapter bridge is available on Linux only. On Windows, select FX2 + C5 or use the test source.".into()
+        } else {
+            "The Wi-Fi adapter bridge (openvrx-wsdr) is not built. Build it with: cmake -S host/wsdr -B host/wsdr/build && cmake --build host/wsdr/build -j 4".into()
+        }
     })
 }
 
