@@ -15,15 +15,16 @@ use std::time::{Duration, Instant};
 const READY: Duration = Duration::from_secs(10);
 
 fn fixture() -> PathBuf {
+    // The test binary sits in target/<profile>/deps (cargo up to 1.9x) or deeper in
+    // target/<profile>/build/<crate>/<hash>/ (newer build-dir layout); the examples are in
+    // target/<profile>/examples either way, so look up the binary's ancestors for it.
     let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap().join("examples");
-    let p = dir.join(format!(
-        "{}openvrx_test_filter{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
-    assert!(p.exists(), "{} is missing (cargo test builds it from the examples)", p.display());
-    p
+    let name = format!("{}openvrx_test_filter{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join("examples").join(&name))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("{name} is missing above {} (cargo test builds it from the examples)", exe.display()))
 }
 
 /// A small picture with structure in every plane, as field `seq`.
@@ -152,7 +153,14 @@ fn slow_plugin_fields_are_late_and_shown_plain() {
     assert!(t1.elapsed() < Duration::from_millis(5), "{:?}", t1.elapsed());
     let r = lf.report();
     assert_eq!((r.fields, r.shown, r.late), (2, 0, 2));
-    assert!(r.busy_ms > 0.0);
+    // Busy from when the worker picks the field up. Instances of one library share one worker
+    // thread, so with the other tests of this file running it can still be on their fields;
+    // once on ours it stays busy for 60 ms, which 1 ms polls cannot miss.
+    let t2 = Instant::now();
+    while lf.report().busy_ms <= 0.0 && t2.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(lf.report().busy_ms > 0.0);
     // With a generous deadline the same plugin is on time again.
     std::thread::sleep(Duration::from_millis(200));
     lf.set_deadline_ms(500.0);

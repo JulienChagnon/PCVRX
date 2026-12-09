@@ -680,6 +680,31 @@ mod tests {
         eprintln!("{:.3} s per s of signal", t0.elapsed().as_secs_f64() / (10.0 * n as f64 / fs));
     }
 
+    /// The envelope C/N estimator reads the combined output's real SNR (white noise, no fade),
+    /// so a combined reading under a single antenna's is not the estimator misreading the sum.
+    #[test]
+    fn envelope_cn_reads_the_combined_snr() {
+        use crate::cn::EnvAcc;
+        let fs = 40e6;
+        let n = 300_000;
+        let env_db = |x: &[Complex32]| {
+            let mut e = EnvAcc::default();
+            for z in x {
+                e.add(z.norm_sqr());
+            }
+            10.0 * e.cn_linear().log10()
+        };
+        for (gain, snr) in [(1.0f32, 0.0), (0.63, 6.0)] {
+            let [a, b, s] = two_antennas(fs, n, 2.5, gain, snr);
+            let (y, _, lat) = combine(fs, &a, &b, TwoPathConfig::default());
+            let from = n / 3;
+            let truth = snr_against(&y[from + lat..], &s[from..n - lat]);
+            let got = env_db(&y[from + lat..]);
+            eprintln!("gain {gain} snr {snr}: combined true {truth:.2} dB, envelope {got:.2} dB, A {:.2} dB", env_db(&a[from..]));
+            assert!((got - truth).abs() < 0.5, "gain {gain} snr {snr}: {got:.2} vs {truth:.2}");
+        }
+    }
+
     #[test]
     fn interpolator_is_exact_at_zero_and_symmetric_at_half() {
         let t = interp_taps(0.0);

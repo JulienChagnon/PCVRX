@@ -81,13 +81,10 @@ impl EnvAcc {
     /// ([`quant_cap`]; `step2` is the squared step of the carried bits, 0 for no cap).
     /// Only below [`QUANT_CAP_MAX_POWER`], where the envelope reading stops being valid.
     pub fn cn_linear_q(&self, step2: f64) -> f64 {
-        let c = self.cn_linear();
-        let m = self.mean();
-        if step2 > 0.0 && self.n > 0 && m < QUANT_CAP_MAX_POWER * step2 {
-            c.min(quant_cap(m, step2))
-        } else {
-            c
+        if self.n == 0 {
+            return self.cn_linear();
         }
+        cap_q(self.cn_linear(), self.mean(), step2)
     }
 
     /// [`Self::cn_linear_q`] in dB.
@@ -129,6 +126,17 @@ impl EnvAcc {
 #[inline]
 pub fn quant_cap(mean: f64, step2: f64) -> f64 {
     (6.0 * (mean / step2 - 0.5)).max(0.0)
+}
+
+/// Linear C/N `c` measured at mean power `mean`, capped by [`quant_cap`] below
+/// [`QUANT_CAP_MAX_POWER`] (`step2` 0: no cap).
+#[inline]
+pub fn cap_q(c: f64, mean: f64, step2: f64) -> f64 {
+    if step2 > 0.0 && mean < QUANT_CAP_MAX_POWER * step2 {
+        c.min(quant_cap(mean, step2))
+    } else {
+        c
+    }
 }
 
 /// Mean power (in step^2) below which [`EnvAcc::cn_linear_q`] applies [`quant_cap`]: a carrier

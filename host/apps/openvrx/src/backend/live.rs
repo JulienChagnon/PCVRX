@@ -2569,12 +2569,19 @@ mod tests {
             while !tx.is_empty() && t0.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(30));
-            if ex.take(&mut st).is_some() {
-                let y: Vec<f32> = st.y[..8].iter().map(|v| v.to_f32()).collect();
-                // The probe writes the picture size into samples 6 and 7.
-                if y[6] == p.active_width() as f32 && y[7] == p.frame_height() as f32 {
-                    probes.push(y.try_into().unwrap());
+            // Wait for this field's filtered picture: the exchange keeps only the newest picture, so
+            // a fixed short wait missed a field under load (the next one replaced it before the take).
+            // Plain fields (plugin still loading, or late) do not count, so they wait the whole 500 ms.
+            let t1 = std::time::Instant::now();
+            while t1.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(2));
+                if ex.take(&mut st).is_some() {
+                    let y: Vec<f32> = st.y[..8].iter().map(|v| v.to_f32()).collect();
+                    // The probe writes the picture size into samples 6 and 7.
+                    if y[6] == p.active_width() as f32 && y[7] == p.frame_height() as f32 {
+                        probes.push(y.try_into().unwrap());
+                        break;
+                    }
                 }
             }
         }

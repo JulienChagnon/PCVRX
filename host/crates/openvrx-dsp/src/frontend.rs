@@ -24,7 +24,7 @@
 //! sin p = E[IQ]/sqrt(E[I^2] E[Q^2]); the correction is
 //! Q' = (Q/g - I sin p)/cos p.
 
-use crate::cn::EnvAcc;
+use crate::cn::{self, EnvAcc};
 use crate::vmath::{apply_pass, circle_sums, glitches, raw_pass};
 use crate::config::{DcConfig, GlitchConfig, IqConfig};
 
@@ -54,6 +54,9 @@ struct WinAcc {
     sqq: f64,
     clips: u64,
     env: EnvAcc,
+    /// Carrier and noise energy, split per block by that block's C/N.
+    car: f64,
+    noi: f64,
     glitch_n: u64,
     glitches: u64,
 }
@@ -283,6 +286,14 @@ impl FrontEnd {
         // and adds black clicks. The floor's damage is handled by the mask instead.
         let c = acc.cn_linear();
         self.block_cn = c;
+        // The window's C/N is the ratio of these sums, not the envelope moments merged over the
+        // window: those count every change of carrier power inside the window (a fade, a gain
+        // step, the diversity weights moving) as noise.
+        if c.is_finite() && acc.n >= 2 {
+            let nz = p / (1.0 + c);
+            self.win.car += (p - nz) * acc.n as f64;
+            self.win.noi += nz * acc.n as f64;
+        }
         if self.glitch_cfg.enabled
             && self.has_mag
             && len >= 8
@@ -324,7 +335,7 @@ impl FrontEnd {
             q_dc: if self.has_mag { self.dc_q as f32 } else { 0.0 },
             clip_pct: (100.0 * w.clips as f64 / n) as f32,
             power_db: (10.0 * w.env.mean().max(1e-12).log10()) as f32,
-            cn_db: if self.has_mag { w.env.cn_db_q(self.step2) } else { f32::NAN },
+            cn_db: if self.has_mag { window_cn_db(&w, self.step2) } else { f32::NAN },
             iq_gain_db: gain_db as f32,
             iq_phase_deg: phase_deg as f32,
             glitch_ppm: if w.glitch_n > 0 {
@@ -413,6 +424,22 @@ impl FrontEnd {
 
 
 
+
+/// The window's C/N in dB: carrier over noise energy summed over its blocks, capped by the
+/// quantiser at the window's mean power (`cn::cap_q`).
+fn window_cn_db(w: &WinAcc, step2: f64) -> f32 {
+    if w.env.n == 0 {
+        return f32::NAN;
+    }
+    let c = if w.noi > 0.0 {
+        w.car / w.noi
+    } else if w.car > 0.0 {
+        f64::INFINITY
+    } else {
+        0.0
+    };
+    cn::lin_to_db(cn::cap_q(c, w.env.mean(), step2))
+}
 
 /// Centre estimate of a block: circle fit when the envelope is constant
 /// enough, else the mean. Returns (centre_i, centre_q, mean power about the
@@ -532,6 +559,47 @@ mod tests {
             im.push((amp * ph.sin() + dc.1 + r * t.sin()) as f32);
         }
         (re, im)
+    }
+
+    /// The window C/N follows the blocks' C/N when the whole level moves inside the window
+    /// (a fade with the noise riding along, a gain step, diversity weights): merging the envelope
+    /// moments over the window read those level changes as noise.
+    #[test]
+    fn window_cn_ignores_level_changes_between_blocks() {
+        let fs = 13.333e6;
+        let n = 400_000;
+        // amp^2 / 18 (noise sigma 3 per axis) = 10 dB.
+        let amp = 180f64.sqrt();
+        // Level steps on block edges (gain steps), and a smooth 40 Hz fade of 1 to 0.1 (20 dB).
+        let fade = |k: usize| 0.55 + 0.45 * (std::f64::consts::TAU * 40.0 * k as f64 / fs).sin();
+        let cases: [(&str, Box<dyn Fn(usize) -> f64>); 4] = [
+            ("constant", Box::new(|_| 1.0)),
+            ("1 / 0.4 every 3 blocks", Box::new(|k| [1.0, 0.4][(k / 6144) % 2])),
+            ("1 / 0.7 / 0.3 every 5 blocks", Box::new(|k| [1.0, 0.7, 0.3][(k / 10240) % 3])),
+            ("40 Hz fade", Box::new(fade)),
+        ];
+        for (name, level) in cases {
+            let mut f = fe(fs);
+            let (mut re, mut im) = carrier(n, (0.0, 0.0), 3, amp);
+            for (k, (r, i)) in re.iter_mut().zip(im.iter_mut()).enumerate() {
+                let g = level(k) as f32;
+                *r *= g;
+                *i *= g;
+            }
+            let mut merged = EnvAcc::default();
+            for (r, i) in re.iter().zip(&im) {
+                merged.add(r * r + i * i);
+            }
+            let mut env = vec![0.0; n];
+            let mut clip = vec![0u8; n];
+            for pos in (0..n).step_by(2048) {
+                let e = (pos + 2048).min(n);
+                f.process(&mut re[pos..e], &mut im[pos..e], &mut env[pos..e], &mut clip[pos..e], pos as u64);
+            }
+            let got = f.stats().cn_db;
+            eprintln!("{name}: window {got:.2} dB, moments merged {:.2} dB", merged.cn_db());
+            assert!((got - 10.0).abs() < 0.6, "{name}: {got:.2} dB");
+        }
     }
 
     #[test]
