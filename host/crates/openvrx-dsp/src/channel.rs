@@ -108,6 +108,8 @@ pub struct ChannelFilter {
     cutoff_hz: f64,
     fi: SymFir,
     fq: SymFir,
+    // Previous filtered IQ and predicted phase increment (rad/sample).
+    feedback: (f32, f32, f32),
     /// Tap sets designed so far, by cutoff (f64 bits).
     designs: Vec<(u64, Vec<f32>)>,
 }
@@ -134,6 +136,7 @@ impl ChannelFilter {
             cutoff_hz: f64::NAN,
             fi: SymFir::identity(),
             fq: SymFir::identity(),
+            feedback: (0.0, 0.0, 0.0),
             designs: Vec::new(),
         };
         f.set_cutoff(cfg.cutoff_hz as f64);
@@ -215,17 +218,55 @@ impl ChannelFilter {
         }
         self.fi.process_in_place(re);
         self.fq.process_in_place(im);
+        if let Some(hz) = self.cfg.tracking_hz.filter(|&v| v > 0.0) {
+            self.track(re, im, hz);
+        }
+    }
+
+    fn track(&mut self, re: &mut [f32], im: &mut [f32], hz: f32) {
+        use crate::fastmath::{atan2, sin_cos};
+        let scale = (std::f64::consts::TAU / self.fs) as f32;
+        let pole = (-scale * hz).exp();
+        let limit = scale * self.cutoff_hz() as f32;
+        let (mut x, mut y, mut w) = self.feedback;
+        for (i, q) in re.iter_mut().zip(im) {
+            // Rotate the previous output forward by the predicted phase.
+            // Equivalent to mixing down, low-passing and mixing back up,
+            // so the downstream discriminator includes the predicted FM.
+            let (s, c) = sin_cos(w);
+            *i = (1.0 - pole) * *i + pole * (c * x - s * y);
+            *q = (1.0 - pole) * *q + pole * (s * x + c * y);
+            let step = atan2(*q * x - *i * y, *i * x + *q * y);
+            w += 0.5 * (step.clamp(-limit, limit) - w);
+            (x, y) = (*i, *q);
+        }
+        self.feedback = (x, y, w);
     }
 
     pub fn reset(&mut self) {
         self.fi.reset();
         self.fq.reset();
+        self.feedback = (0.0, 0.0, 0.0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracking_preserves_offset_tone_across_blocks() {
+        let mut f = ChannelFilter::new(&ChannelFilterConfig::default(), 40e6);
+        let mut x: Vec<_> = (0..512).map(|k| (0.5 * k as f32).cos()).collect();
+        let mut y: Vec<_> = (0..512).map(|k| (0.5 * k as f32).sin()).collect();
+        for (i, q) in x.chunks_mut(17).zip(y.chunks_mut(17)) {
+            f.track(i, q, 2e6);
+        }
+        assert!((f.feedback.2 - 0.5).abs() < 0.001);
+        assert!((x[511].hypot(y[511]) - 1.0).abs() < 0.001);
+        f.reset();
+        assert_eq!(f.feedback, (0.0, 0.0, 0.0));
+    }
 
     #[test]
     fn nco_shifts_tone_phase_continuously() {

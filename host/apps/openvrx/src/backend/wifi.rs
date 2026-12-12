@@ -390,8 +390,14 @@ impl WifiRadio {
             WifiDiversity::Combine => {
                 match *self.live.paths.lock().unwrap_or_else(|e| e.into_inner()) {
                     Some(s) if s.skew_settled => format!(
-                        "ant A+B {:.0}/{:.0}dB w {:.2}/{:.2} skew {:+.1}",
-                        s.snr_db[0], s.snr_db[1], s.weight[0], s.weight[1], s.skew
+                        "ant A+B {:.0}/{:.0}dB w {:.2}/{:.2} skew {:+.1}{}",
+                        s.snr_db[0],
+                        s.snr_db[1],
+                        s.weight[0],
+                        s.weight[1],
+                        s.skew,
+                        // Noise-null weights in use, and the noise share both antennas have in common.
+                        if s.nulling { format!(" null {:.2}", s.noise_coherence) } else { String::new() }
                     ),
                     Some(s) => format!("ant A+B {:.0}/{:.0}dB (measuring skew)", s.snr_db[0], s.snr_db[1]),
                     None => format!("ant A+B {:.0}/{:.0}dB", p[0], p[1]),
@@ -428,12 +434,27 @@ fn adapters(exe: &PathBuf) -> Result<Vec<String>, String> {
         .collect())
 }
 
+// The bridge scans again on startup. With a mixed list its first
+// device can change, so keep generic settings unless every ID matches.
+fn only_t3u(found: &[String]) -> bool {
+    !found.is_empty() && found.iter().all(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| {
+            v["vid"] == "2357" && v["pid"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("012d"))
+        })
+    })
+}
+
 /// DSP configuration for the adapter at `fs`: the receiver's own settings
 /// with a sample format at that rate. The 8x8 lane format gives the right
 /// full scale (+-512 in 10-bit units, the adapter's 12-bit +-2048 / 4);
 /// its divider sets the rate (240 MHz / 12 = 20 MS/s, / 6 = 40 MS/s).
-pub fn dsp_config(base: &RxDspConfig, fs: f64, invert: bool) -> RxDspConfig {
-    openvrx_dsp::twopath::adapter_dsp_config(base, fs, invert)
+fn dsp_config(base: &RxDspConfig, fs: f64, invert: bool, t3u: bool) -> RxDspConfig {
+    let mut cfg = openvrx_dsp::twopath::adapter_dsp_config(base, fs, invert);
+    if t3u && fs == 40e6 && cfg.channel_filter == openvrx_dsp::ChannelFilterConfig::default() {
+        cfg.channel_filter.min_cutoff_hz = 3.25e6;
+        cfg.channel_filter.cn_lo_db = 7.0;
+    }
+    cfg
 }
 
 /// Starts the bridge and the DSP thread.
@@ -474,6 +495,7 @@ pub(super) fn open(
         live: Arc::clone(&live),
         stop: Arc::clone(&stop),
         invert: s.invert,
+        t3u: only_t3u(&found),
         tap,
     };
     let thread = std::thread::Builder::new()
@@ -506,6 +528,7 @@ struct WifiDspCtx {
     live: Arc<WifiLive>,
     stop: Arc<AtomicBool>,
     invert: bool,
+    t3u: bool,
     /// Raw recording input (open while recording).
     tap: Arc<RecTap>,
 }
@@ -811,7 +834,7 @@ fn dsp_loop(c: WifiDspCtx, base: RxDspConfig) {
                 DspCmd::Config(cfg) => {
                     base = *cfg;
                     if let Some(d) = dsp.as_mut() {
-                        d.set_config(dsp_config(&base, fs, c.invert));
+                        d.set_config(dsp_config(&base, fs, c.invert, c.t3u));
                     }
                 }
                 DspCmd::Event(e) => {
@@ -830,7 +853,7 @@ fn dsp_loop(c: WifiDspCtx, base: RxDspConfig) {
             Front::Start { fs: f, rebuild } => {
                 match dsp.as_mut() {
                     Some(d) if !rebuild => d.note_event(RxEvent::Reset),
-                    _ => dsp = Some(RxDsp::new(WIFI_RX, dsp_config(&base, f, c.invert))),
+                    _ => dsp = Some(RxDsp::new(WIFI_RX, dsp_config(&base, f, c.invert, c.t3u))),
                 }
                 fs = f;
             }
@@ -928,6 +951,7 @@ fn front_loop(
         let mut iq = match mode {
             WifiDiversity::Combine => {
                 let mut out = Vec::with_capacity(a.len());
+                r.comb.set_channel_hz(bank.shift_hz);
                 r.comb.process(&a, &b, &mut out);
                 out
             }
@@ -966,10 +990,29 @@ mod tests {
     #[test]
     fn rates_map_to_exact_dividers() {
         let base = RxDspConfig::default();
-        assert_eq!(dsp_config(&base, 20e6, false).sample_rate_hz(), 20e6);
-        assert_eq!(dsp_config(&base, 40e6, true).sample_rate_hz(), 40e6);
-        assert!(dsp_config(&base, 40e6, true).invert);
-        assert!(!dsp_config(&base, 20e6, false).glitch.enabled);
+        assert_eq!(dsp_config(&base, 20e6, false, true).sample_rate_hz(), 20e6);
+        assert_eq!(dsp_config(&base, 40e6, true, true).sample_rate_hz(), 40e6);
+        assert!(dsp_config(&base, 40e6, true, true).invert);
+        assert!(!dsp_config(&base, 20e6, false, true).glitch.enabled);
+    }
+
+    #[test]
+    fn channel_defaults_are_specific_to_the_40_msps_t3u() {
+        let id = r#"{"vid":"2357","pid":"012d","chip_pid":"b812"}"#.to_string();
+        assert!(only_t3u(std::slice::from_ref(&id)));
+        assert!(!only_t3u(&[]));
+        assert!(!only_t3u(&["invalid".into()]));
+        assert!(!only_t3u(&[id, r#"{"vid":"2357","pid":"0001"}"#.into()]));
+        let mut base = RxDspConfig::default();
+        let cfg = dsp_config(&base, 40e6, false, true);
+        assert_eq!(cfg.channel_filter.min_cutoff_hz, 3.25e6);
+        assert_eq!(cfg.channel_filter.cn_lo_db, 7.0);
+        assert_eq!(cfg.channel_filter.cn_hi_db, 10.0);
+        assert_eq!(cfg.channel_filter.cutoff_hz, 8e6);
+        assert_eq!(dsp_config(&base, 20e6, false, true).channel_filter, base.channel_filter);
+        assert_eq!(dsp_config(&base, 40e6, false, false).channel_filter, base.channel_filter);
+        base.channel_filter.min_cutoff_hz = 4e6;
+        assert_eq!(dsp_config(&base, 40e6, false, true).channel_filter, base.channel_filter);
     }
 
     /// Two antennas of one FM video signal (same LO and clock, B three
@@ -1016,6 +1059,7 @@ mod tests {
             live,
             stop: Arc::new(AtomicBool::new(false)),
             invert: false,
+            t3u: true,
             tap,
         };
         let amp = 600.0; // 12-bit units

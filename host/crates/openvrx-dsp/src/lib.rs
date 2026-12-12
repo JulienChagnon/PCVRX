@@ -1007,6 +1007,23 @@ impl RxDsp {
         }
         lap(&mut self.stage_ns, 2);
         // Click repair.
+        self.clicks.video_bounds = match (
+            self.cfg.clicks.video_margin_ire,
+            self.snap.levels,
+            self.snap.standard,
+            self.snap.lock,
+        ) {
+            (Some(m), Some((tip, blank)), Some(std), LockState::Locked) if m >= 0.0 => {
+                // The last locked levels are absolute Hz. The discriminator
+                // sees radians per sample relative to the current NCO.
+                let hz_per_ire = (tip - blank) / std.params().sync_ire as f64;
+                let white = blank + 100.0 * hz_per_ire;
+                let pad = m as f64 * hz_per_ire.abs();
+                let rad = |hz: f64| ((hz - shift_now) / k_hz) as f32;
+                Some((rad(tip.min(white) - pad), rad(tip.max(white) + pad)))
+            }
+            _ => None,
+        };
         self.d2.clear();
         let ev0 = self.clicks.events.len();
         self.clicks.process(&self.d, &self.envd, chs.power as f32, &mut self.d2, &mut mid.dmg);

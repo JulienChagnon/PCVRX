@@ -713,7 +713,8 @@ impl SignalSource {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WifiDiversity {
-    /// Both antennas, combined before the FM discriminator (maximal ratio).
+    /// Both antennas, combined before the FM discriminator (maximal ratio,
+    /// or weights that null the noise both antennas share: twopath).
     #[default]
     Combine,
     /// Antenna A only.

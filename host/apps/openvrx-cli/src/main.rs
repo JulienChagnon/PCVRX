@@ -60,6 +60,8 @@
 //! A Wi-Fi adapter recording (two antennas as receivers 0 and 1) is decoded with the antennas
 //! combined as in the live app (`feed.rs`); the other commands read receiver 0.
 //! OPENVRX_ANTENNA=a or b decodes one antenna of such a recording alone (diversity comparisons).
+//! OPENVRX_COMBINER=mrc or null picks the two-antenna weights: maximal ratio, or weights that
+//! also null the noise both antennas share.
 
 use openvrx_core::{Frame, LanePreset, LineRecord};
 use openvrx_dsp::{RxDsp, RxDspConfig, RxStats};
@@ -407,6 +409,7 @@ fn decode_live(
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
     let (mut byte, mut saved, mut fields) = (0u64, 0usize, 0u64);
+    let log_positions = std::env::var_os("OPENVRX_FRAME_POSITIONS").is_some();
     'read: loop {
         let n = r.read()?;
         if n == 0 {
@@ -430,6 +433,7 @@ fn decode_live(
                 pipe = Some((std, VideoPipeline::new(&vc)));
             }
             let Some((_, p)) = pipe.as_mut() else { continue };
+            let src_position = line.src_position;
             let o = p.push_line(line);
             let Some(rows) = o.updated_rows else { continue };
             let f = p.current_frame();
@@ -463,6 +467,9 @@ fn decode_live(
                     image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.to_rgba8()).ok_or("frame size")?;
                 let path = out.join(format!("{}-live{saved:04}.png", rec.name()));
                 img.save(&path).map_err(|e| e.to_string())?;
+                if log_positions {
+                    println!("frame {saved} {src_position:.1}");
+                }
                 saved += 1;
             }
         }

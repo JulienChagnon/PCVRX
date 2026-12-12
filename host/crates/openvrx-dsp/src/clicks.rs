@@ -50,6 +50,7 @@ fn any_spike(d: &[f32], i0: usize, i1: usize, thr: f32) -> bool {
 #[derive(Clone, Debug)]
 pub struct ClickRepair {
     cfg: ClickConfig,
+    pub(crate) video_bounds: Option<(f32, f32)>,
     h: usize,
     /// Absolute index of `d[0]`.
     b0: i64,
@@ -75,6 +76,7 @@ impl ClickRepair {
         let delay = 2 * h + 3;
         ClickRepair {
             cfg: cfg.clone(),
+            video_bounds: None,
             h,
             b0: -(delay as i64),
             d: vec![0.0; delay],
@@ -238,7 +240,13 @@ impl ClickRepair {
             self.events.push(c);
             return c + h as i64 + 1;
         }
-        if min_env < dip && e.abs() >= self.cfg.dip_impulse_rad {
+        // Both flanks must return to legal video. Preserve sustained
+        // excursions and transitions even if the level estimate lags.
+        let isolated = dipped && self.video_bounds.is_some_and(|(low, high)| {
+            let legal = |x: f32| low <= x && x <= high;
+            !legal(d[i]) && legal(d[i - 2]) && legal(d[i + 2])
+        });
+        if isolated || (min_env < dip && e.abs() >= self.cfg.dip_impulse_rad) {
             let (a, b) = (d[i - 2], d[i + 2]);
             for (j, k) in (i - 1..=i + 1).enumerate() {
                 d[k] = a + (b - a) * (j + 1) as f32 / 4.0;
@@ -267,6 +275,25 @@ mod tests {
         (0..n)
             .map(|k| 0.9 * ((k as f32) * 0.07).sin() + 0.5 * ((k as f32) * 0.31).sin() - 0.2)
             .collect()
+    }
+
+    #[test]
+    fn video_gate_requires_dip_and_legal_flanks() {
+        let mut d = vec![0.0; 128];
+        let mut env = vec![1.0; 128];
+        for i in [20, 40, 60, 80] {
+            d[i] = 1.5;
+            env[i] = 0.01;
+        }
+        env[40] = 1.0;
+        d[62] = 1.0;
+        d[80] = 0.6;
+        let mut cr = ClickRepair::new(&ClickConfig::default(), false);
+        cr.video_bounds = Some((-0.7, 0.7));
+        let (out, _) = run(&mut cr, &d, &env, 7);
+        assert_eq!(cr.events, [20]);
+        d[20] = 0.0;
+        assert_eq!(&out[cr.delay()..], &d[..128 - cr.delay()]);
     }
 
     #[test]

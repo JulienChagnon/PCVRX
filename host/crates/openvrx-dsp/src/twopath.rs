@@ -24,6 +24,18 @@
 //!    does not (M2 = S + N, M4 = S^2 + 4 S N + 2 N^2, so S = sqrt(2 M2^2 -
 //!    M4)). That needs nothing to be known about either antenna's gain or
 //!    noise floor.
+//!
+//!    Noise common to both antennas (`null_common`). Maximal ratio assumes
+//!    independent noise and can reinforce a shared noise component.
+//!    With the noise covariance Q measured
+//!    where there is no carrier (a band of width 0.2 fs around minus the
+//!    channel offset: the channel sits at +fs/4, its mirror is empty), the
+//!    weights become the largest generalised eigenvector of (R, Q), R the
+//!    two antennas' covariance over the whole band: w = Q^-1 h, the best
+//!    SNR any pair of weights gives, which places a null on the common noise
+//!    while keeping as much of the carrier as it can. Without common noise
+//!    (Q diagonal) it is maximal ratio again. The scale of Q does not
+//!    matter, only its shape, so the band edges' roll-off does not bias it.
 //! 3. Continuity. A weight pair means the same turned by any common angle,
 //!    so each new pair is turned to lie nearest the one in use (an antenna
 //!    with no carrier has a random phase against the other and must not
@@ -35,6 +47,7 @@
 
 use crate::RxDspConfig;
 use openvrx_core::{Complex32, LanePreset, SampleFormat};
+use rustfft::num_complex::Complex64;
 
 /// The DSP's configuration for an adapter stream at `fs` (complex samples
 /// in 10-bit units through `RxDsp::push_iq`; the lane format only states
@@ -143,19 +156,187 @@ pub struct TwoPathConfig {
     pub snr_cap: f64,
     /// Smallest normalised correlation at the peak lag that moves the skew.
     pub min_coherence: f32,
+    /// Weights from the noise covariance (module notes), once the channel
+    /// offset is known ([`TwoPath::set_channel_hz`]) and Q has settled.
+    pub null_common: bool,
+    /// Blocks the noise covariance is averaged over (the common noise is a
+    /// property of the setup; the per-path chip gain moves it slowly).
+    pub noise_blocks: f64,
 }
 
 impl Default for TwoPathConfig {
     fn default() -> Self {
         TwoPathConfig {
-            block_s: 25.6e-6,
-            alpha: 0.25,
+            // Longer blocks reduce the frequency of weight updates.
+            block_s: 76.8e-6,
+            alpha: 0.33,
             max_skew_s: 0.6e-6,
             skew: None,
             snr_cap: 1000.0,
             min_coherence: 0.15,
+            null_common: true,
+            noise_blocks: 256.0,
         }
     }
+}
+
+/// Noise taps (complex band-pass) and their output stride.
+const NOISE_TAPS: usize = 48;
+const NOISE_STRIDE: usize = 32;
+/// Blocks of noise before its covariance is used.
+const NOISE_WARMUP: u32 = 32;
+/// Diagonal loading of Q, as a share of its mean diagonal: keeps the solve
+/// sane if the two antennas' noise were ever (nearly) identical.
+const NOISE_LOADING: f64 = 0.01;
+
+/// The two antennas' noise covariance, from a band without the carrier.
+struct NoiseCov {
+    /// Taps in time order of the samples they multiply (oldest first).
+    taps: Vec<Complex32>,
+    ha: Vec<Complex32>,
+    hb: Vec<Complex32>,
+    /// Index in `ha` of the newest sample of the next output.
+    next: usize,
+    /// This block: sum |a|^2, |b|^2, a conj(b), outputs.
+    s: [f64; 4],
+    n: u32,
+    /// Smoothed per output: E|a|^2, E|b|^2, E a conj(b).
+    q: [f64; 4],
+    blocks: u32,
+}
+
+impl NoiseCov {
+    fn new() -> NoiseCov {
+        NoiseCov {
+            taps: Vec::new(),
+            ha: Vec::new(),
+            hb: Vec::new(),
+            next: NOISE_TAPS - 1,
+            s: [0.0; 4],
+            n: 0,
+            q: [0.0; 4],
+            blocks: 0,
+        }
+    }
+
+    /// Pass band of 0.2 fs centred on `centre_hz`: a Blackman-windowed sinc
+    /// turned to that frequency. A common turn of both outputs leaves
+    /// a conj(b) alone, so the taps' phase origin does not matter.
+    fn tune(&mut self, centre_hz: f64, fs: f64) {
+        let fc = 0.1;
+        let m = NOISE_TAPS as f64 - 1.0;
+        let w0 = std::f64::consts::TAU * centre_hz / fs;
+        self.taps = (0..NOISE_TAPS)
+            .map(|k| {
+                // Tap k multiplies the sample NOISE_TAPS - 1 - k back.
+                let d = m - k as f64;
+                let x = k as f64 - m / 2.0;
+                let sinc = if x.abs() < 1e-9 { 2.0 * fc } else { (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x) };
+                let u = k as f64 / m;
+                let win = 0.42 - 0.5 * (std::f64::consts::TAU * u).cos() + 0.08 * (2.0 * std::f64::consts::TAU * u).cos();
+                let h = sinc * win;
+                Complex32::new((h * (w0 * d).cos()) as f32, (h * (w0 * d).sin()) as f32)
+            })
+            .collect();
+        self.clear();
+        self.q = [0.0; 4];
+        self.blocks = 0;
+    }
+
+    fn clear(&mut self) {
+        self.ha.clear();
+        self.hb.clear();
+        self.next = NOISE_TAPS - 1;
+    }
+
+    fn push(&mut self, a: &[Complex32], b: &[Complex32]) {
+        if self.taps.is_empty() {
+            return;
+        }
+        self.ha.extend_from_slice(a);
+        self.hb.extend_from_slice(b);
+        const LANES: usize = 8;
+        let t = NOISE_TAPS;
+        let mut p = self.next;
+        while p < self.ha.len() {
+            let (xa, xb) = (&self.ha[p + 1 - t..=p], &self.hb[p + 1 - t..=p]);
+            // LANES independent sums (one running sum is a chain of
+            // dependent adds and does not vectorise).
+            let mut acc = [[0f32; LANES]; 4];
+            for ((hc, ac), bc) in self.taps.chunks_exact(LANES).zip(xa.chunks_exact(LANES)).zip(xb.chunks_exact(LANES)) {
+                for l in 0..LANES {
+                    let (h, x, y) = (hc[l], ac[l], bc[l]);
+                    acc[0][l] += h.re * x.re - h.im * x.im;
+                    acc[1][l] += h.re * x.im + h.im * x.re;
+                    acc[2][l] += h.re * y.re - h.im * y.im;
+                    acc[3][l] += h.re * y.im + h.im * y.re;
+                }
+            }
+            let s = |r: &[f32; LANES]| r.iter().sum::<f32>();
+            let ya = Complex32::new(s(&acc[0]), s(&acc[1]));
+            let yb = Complex32::new(s(&acc[2]), s(&acc[3]));
+            let c = ya * yb.conj();
+            self.s[0] += ya.norm_sqr() as f64;
+            self.s[1] += yb.norm_sqr() as f64;
+            self.s[2] += c.re as f64;
+            self.s[3] += c.im as f64;
+            self.n += 1;
+            p += NOISE_STRIDE;
+        }
+        let keep = self.ha.len().saturating_sub(t - 1);
+        self.ha.drain(..keep);
+        self.hb.drain(..keep);
+        self.next = p - keep;
+    }
+
+    fn block_done(&mut self, noise_blocks: f64) {
+        if self.n == 0 {
+            return;
+        }
+        self.blocks = self.blocks.saturating_add(1);
+        let k = 1.0 / (self.blocks as f64).min(noise_blocks.max(1.0));
+        for (q, s) in self.q.iter_mut().zip(&self.s) {
+            *q += k * (s / self.n as f64 - *q);
+        }
+        self.s = [0.0; 4];
+        self.n = 0;
+    }
+
+    fn ready(&self) -> bool {
+        self.blocks >= NOISE_WARMUP && self.q[0] > 0.0 && self.q[1] > 0.0
+    }
+
+    fn coherence(&self) -> f32 {
+        if self.q[0] > 0.0 && self.q[1] > 0.0 {
+            (self.q[2].hypot(self.q[3]) / (self.q[0] * self.q[1]).sqrt()).min(1.0) as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The largest generalised eigenvector v of (R, Q), 2x2 Hermitian, Q
+/// positive definite: R v = lambda Q v. R = [[ra, rc], [rc*, rb]], Q alike.
+/// The combiner's output for weights v is v^H x.
+fn max_snr_weights(ra: f64, rb: f64, rc: Complex64, qa: f64, qb: f64, qc: Complex64) -> Option<[Complex64; 2]> {
+    let det = qa * qb - qc.norm_sqr();
+    if !(det > 0.0) {
+        return None;
+    }
+    // M = Q^-1 R.
+    let m11 = (qb * ra - qc * rc.conj()) / det;
+    let m12 = (qb * rc - qc * rb) / det;
+    let m21 = (qa * rc.conj() - qc.conj() * ra) / det;
+    let m22 = (qa * rb - qc.conj() * rc) / det;
+    let tr = m11 + m22;
+    let dm = m11 * m22 - m12 * m21;
+    let lam = 0.5 * (tr + (tr * tr - 4.0 * dm).sqrt());
+    // Two forms of the same eigenvector: take the better conditioned one.
+    let v1 = [m12, lam - m11];
+    let v2 = [lam - m22, m21];
+    let n = |v: &[Complex64; 2]| v[0].norm_sqr() + v[1].norm_sqr();
+    let v = if n(&v1) >= n(&v2) { v1 } else { v2 };
+    (n(&v) > 0.0 && n(&v).is_finite()).then_some(v)
 }
 
 /// What the combiner sees, for the OSD and status.
@@ -172,6 +353,10 @@ pub struct TwoPathStats {
     pub skew_settled: bool,
     /// |correlation| of A and the aligned B over their powers (0..1).
     pub coherence: f32,
+    /// The same for the noise band only (0 until measured).
+    pub noise_coherence: f32,
+    /// The weights come from the noise covariance (`null_common`).
+    pub nulling: bool,
 }
 
 /// The combiner (see the module notes).
@@ -213,6 +398,10 @@ pub struct TwoPath {
     wb: Complex32,
     wa_step: Complex32,
     wb_step: Complex32,
+    /// Channel offset the noise band is placed against (0: not known).
+    ch_hz: f64,
+    noise: NoiseCov,
+    nulling: bool,
 }
 
 /// Windowed-sinc taps for the value at position `-frac` relative to tap
@@ -270,6 +459,9 @@ impl TwoPath {
             wb: Complex32::new(0.0, 0.0),
             wa_step: Complex32::new(0.0, 0.0),
             wb_step: Complex32::new(0.0, 0.0),
+            ch_hz: 0.0,
+            noise: NoiseCov::new(),
+            nulling: false,
             cfg,
         };
         if let Some(s) = t.cfg.skew {
@@ -298,12 +490,29 @@ impl TwoPath {
         self.taps = interp_taps(f);
     }
 
+    /// Where the channel sits in the input (the adapter's offset, +fs/4).
+    /// The noise covariance is measured around its mirror, which needs the
+    /// channel at least 0.2 fs off centre; nearer, or 0, there is no empty
+    /// band and the weights stay maximal ratio. A change starts Q over.
+    pub fn set_channel_hz(&mut self, hz: f64) {
+        if hz == self.ch_hz {
+            return;
+        }
+        self.ch_hz = hz;
+        if hz.abs() >= 0.2 * self.fs && hz.abs() <= 0.3 * self.fs {
+            self.noise.tune(-hz, self.fs);
+        } else {
+            self.noise = NoiseCov::new();
+        }
+    }
+
     /// Samples lost on both antennas: the history is dropped (the caller
-    /// marks the same gap downstream); weights and skew are kept.
+    /// marks the same gap downstream); weights, skew and Q are kept.
     pub fn gap(&mut self) {
         for z in self.xa.iter_mut().chain(self.xb.iter_mut()) {
             *z = Complex32::new(0.0, 0.0);
         }
+        self.noise.clear();
     }
 
     pub fn stats(&self) -> TwoPathStats {
@@ -316,6 +525,8 @@ impl TwoPath {
             skew: self.skew,
             skew_settled: self.skew_settled,
             coherence: coh.min(1.0),
+            noise_coherence: self.noise.coherence(),
+            nulling: self.nulling,
         }
     }
 
@@ -421,6 +632,9 @@ impl TwoPath {
         self.s4[1] += sum(&acc[3]);
         self.sc.0 += sum(&acc[4]);
         self.sc.1 += sum(&acc[5]);
+        if self.cfg.null_common {
+            self.noise.push(a_run, yb);
+        }
 
         // 3. Weighted sum, the weights moving in a straight line.
         let base = out.len();
@@ -525,6 +739,27 @@ impl TwoPath {
             wa = Complex32::new((g[0] / gm) as f32, 0.0);
             // a conj(b) has the angle that turns b onto a.
             wb = Complex32::new((g[1] / gm * self.c.0 / cm) as f32, (g[1] / gm * self.c.1 / cm) as f32);
+        }
+        self.noise.block_done(self.cfg.noise_blocks);
+        self.nulling = false;
+        if self.cfg.null_common && self.noise.ready() {
+            let q = &self.noise.q;
+            let load = NOISE_LOADING * 0.5 * (q[0] + q[1]);
+            let v = max_snr_weights(
+                self.m2[0],
+                self.m2[1],
+                Complex64::new(self.c.0, self.c.1),
+                q[0] + load,
+                q[1] + load,
+                Complex64::new(q[2], q[3]),
+            );
+            if let Some(v) = v {
+                // Output v^H x: the weights applied are conj(v), the larger 1.
+                let top = v[0].norm().max(v[1].norm());
+                wa = Complex32::new((v[0].re / top) as f32, (-v[0].im / top) as f32);
+                wb = Complex32::new((v[1].re / top) as f32, (-v[1].im / top) as f32);
+                self.nulling = true;
+            }
         }
         // The same pair turned by the common angle nearest the pair in use.
         let inner = self.wa.conj() * wa + self.wb.conj() * wb;
@@ -669,15 +904,18 @@ mod tests {
         let fs = 40e6;
         let n = 4_000_000;
         let [a, b, _] = two_antennas(fs, n, 2.5, 0.63, 6.0);
-        let mut t = TwoPath::new(fs, TwoPathConfig::default());
-        let mut out = Vec::new();
-        let t0 = std::time::Instant::now();
-        for _ in 0..10 {
-            for (ca, cb) in a.chunks(16384).zip(b.chunks(16384)) {
-                t.process(ca, cb, &mut out);
+        for null in [false, true] {
+            let mut t = TwoPath::new(fs, TwoPathConfig { null_common: null, ..TwoPathConfig::default() });
+            t.set_channel_hz(0.25 * fs);
+            let mut out = Vec::new();
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 {
+                for (ca, cb) in a.chunks(16384).zip(b.chunks(16384)) {
+                    t.process(ca, cb, &mut out);
+                }
             }
+            eprintln!("null_common {null}: {:.3} s per s of signal", t0.elapsed().as_secs_f64() / (10.0 * n as f64 / fs));
         }
-        eprintln!("{:.3} s per s of signal", t0.elapsed().as_secs_f64() / (10.0 * n as f64 / fs));
     }
 
     /// The envelope C/N estimator reads the combined output's real SNR (white noise, no fade),
@@ -703,6 +941,84 @@ mod tests {
             eprintln!("gain {gain} snr {snr}: combined true {truth:.2} dB, envelope {got:.2} dB, A {:.2} dB", env_db(&a[from..]));
             assert!((got - truth).abs() < 0.5, "gain {gain} snr {snr}: {got:.2} vs {truth:.2}");
         }
+    }
+
+    /// The carrier moved to +fs/4 as the adapter delivers it, then white
+    /// noise of total power 1 per antenna: a share `common` of it the same
+    /// on both antennas (B's turned by 2.2 rad), the rest independent.
+    /// Returns (A, B, A's carrier alone).
+    fn common_noise(fs: f64, n: usize, b_gain: f32, snr_db: f64, common: f32) -> [Vec<Complex32>; 3] {
+        let [a, b, s] = two_antennas(fs, n, 0.0, b_gain, 80.0);
+        let amp = 10f64.powf(snr_db / 20.0) as f32 / (s.iter().map(|z| z.norm_sqr()).sum::<f32>() / n as f32).sqrt();
+        let (mut rc, mut ri) = (Rng::new(11), Rng::new(12));
+        let sc = (common / 2.0).sqrt();
+        let si = ((1.0 - common) / 2.0).sqrt();
+        let turn = Complex32::from_polar(1.0, 2.2);
+        let mut out = [Vec::new(), Vec::new(), Vec::new()];
+        let quarter = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        for k in 0..n {
+            let q = quarter[k & 3];
+            let up = Complex32::new(q.0, q.1) * amp;
+            let c = Complex32::new(rc.gauss() as f32, rc.gauss() as f32) * sc;
+            let na = Complex32::new(ri.gauss() as f32, ri.gauss() as f32) * si;
+            let nb = Complex32::new(ri.gauss() as f32, ri.gauss() as f32) * si;
+            out[0].push(a[k] * up + c + na);
+            out[1].push(b[k] * up + c * turn + nb);
+            out[2].push(s[k] * up);
+        }
+        out
+    }
+
+    fn combine_at(fs: f64, a: &[Complex32], b: &[Complex32], null: bool) -> (Vec<Complex32>, TwoPathStats, usize) {
+        let mut t = TwoPath::new(fs, TwoPathConfig { skew: Some(0.0), null_common: null, ..TwoPathConfig::default() });
+        t.set_channel_hz(0.25 * fs);
+        let (mut out, mut all) = (Vec::new(), Vec::new());
+        for (ca, cb) in a.chunks(8192).zip(b.chunks(8192)) {
+            t.process(ca, cb, &mut out);
+            all.extend_from_slice(&out);
+        }
+        (all, t.stats(), t.latency())
+    }
+
+    #[test]
+    fn nulling_common_noise_beats_maximal_ratio() {
+        let fs = 40e6;
+        let n = 600_000;
+        for (common, want) in [(0.85f32, 3.0), (0.0, -0.3)] {
+            let [a, b, s] = common_noise(fs, n, 0.8, 3.0, common);
+            let (ym, _, lat) = combine_at(fs, &a, &b, false);
+            let (yn, st, _) = combine_at(fs, &a, &b, true);
+            let from = n / 3;
+            let snr = |y: &[Complex32]| snr_against(&y[from + lat..], &s[from..n - lat]);
+            let (sa, sm, sn) = (snr_against(&a[from..], &s[from..]), snr(&ym), snr(&yn));
+            eprintln!(
+                "common {common}: A {sa:.2} MRC {sm:.2} null {sn:.2} dB, noise coherence {:.3}, nulling {}",
+                st.noise_coherence, st.nulling
+            );
+            assert!(st.nulling);
+            assert!((st.noise_coherence - common).abs() < 0.05, "coherence {}", st.noise_coherence);
+            assert!(sn > sm + want, "common {common}: null {sn:.2} vs MRC {sm:.2}");
+            assert!(sn > sa, "null {sn:.2} vs A {sa:.2}");
+        }
+    }
+
+    #[test]
+    fn max_snr_weights_is_maximal_ratio_without_common_noise() {
+        // R = h h^H + Q, Q diagonal: v must be Q^-1 h up to scale.
+        let (h0, h1) = (Complex64::new(0.7, 0.2), Complex64::new(-0.3, 0.5));
+        let (qa, qb) = (0.5, 2.0);
+        let v = max_snr_weights(
+            h0.norm_sqr() + qa,
+            h1.norm_sqr() + qb,
+            h0 * h1.conj(),
+            qa,
+            qb,
+            Complex64::new(0.0, 0.0),
+        )
+        .expect("weights");
+        let want = [h0 / qa, h1 / qb];
+        let ratio = v[0] / want[0];
+        assert!((v[1] / want[1] - ratio).norm() < 1e-9 * ratio.norm(), "{v:?} vs {want:?}");
     }
 
     #[test]

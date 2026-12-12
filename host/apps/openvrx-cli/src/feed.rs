@@ -19,7 +19,35 @@ pub fn is_adapter(r: &Recording) -> bool {
 
 /// `base` with the recording's sample format (and, for the adapter, its
 /// polarity and stream settings).
-pub fn dsp_config(r: &Recording, mut base: RxDspConfig) -> Result<RxDspConfig, String> {
+pub fn dsp_config(r: &Recording, base: RxDspConfig) -> Result<RxDspConfig, String> {
+    let c = dsp_config_inner(r, base)?;
+    json_patch(c)
+}
+
+/// OPENVRX_DSP_JSON='{"channel_filter":{"adaptive":false}}': a JSON object
+/// merged into the DSP configuration (objects key by key, anything else
+/// replaced), for tuning runs without a rebuild.
+fn json_patch(c: RxDspConfig) -> Result<RxDspConfig, String> {
+    let Ok(s) = std::env::var("OPENVRX_DSP_JSON") else {
+        return Ok(c);
+    };
+    fn merge(a: &mut serde_json::Value, b: serde_json::Value) {
+        match (a, b) {
+            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                for (k, v) in b {
+                    merge(a.entry(k).or_insert(serde_json::Value::Null), v);
+                }
+            }
+            (a, b) => *a = b,
+        }
+    }
+    let patch: serde_json::Value = serde_json::from_str(&s).map_err(|e| format!("OPENVRX_DSP_JSON: {e}"))?;
+    let mut v = serde_json::to_value(&c).map_err(|e| e.to_string())?;
+    merge(&mut v, patch);
+    serde_json::from_value(v).map_err(|e| format!("OPENVRX_DSP_JSON: {e}"))
+}
+
+fn dsp_config_inner(r: &Recording, mut base: RxDspConfig) -> Result<RxDspConfig, String> {
     let info = r.receiver(0).map_err(|e| e.to_string())?;
     if is_adapter(r) {
         let invert = r
@@ -127,7 +155,33 @@ impl Feed {
             gain: [1.0; 2],
             shift_hz: 0.0,
             fs,
-            comb: (paths == 2).then(|| TwoPath::new(fs, TwoPathConfig::default())),
+            comb: (paths == 2).then(|| {
+                // OPENVRX_COMBINER=mrc|null: maximal ratio, or weights that null
+                // the noise both antennas share (twopath `null_common`).
+                let mut cfg = TwoPathConfig::default();
+                match std::env::var("OPENVRX_COMBINER").as_deref() {
+                    Ok("null") => cfg.null_common = true,
+                    Ok("mrc") => cfg.null_common = false,
+                    _ => {}
+                }
+                // OPENVRX_TWOPATH="alpha=0.1,block_us=25.6,noise_blocks=256": tuning runs.
+                if let Ok(s) = std::env::var("OPENVRX_TWOPATH") {
+                    for kv in s.split(',').filter(|kv| !kv.is_empty()) {
+                        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                        let Ok(v) = v.parse::<f64>() else {
+                            eprintln!("OPENVRX_TWOPATH: bad value in {kv:?}");
+                            continue;
+                        };
+                        match k {
+                            "alpha" => cfg.alpha = v,
+                            "block_us" => cfg.block_s = v * 1e-6,
+                            "noise_blocks" => cfg.noise_blocks = v,
+                            _ => eprintln!("OPENVRX_TWOPATH: unknown key {k:?}"),
+                        }
+                    }
+                }
+                TwoPath::new(fs, cfg)
+            }),
             shift: Shift::default(),
             bytes: [Vec::new(), Vec::new()],
             iq: [Vec::new(), Vec::new()],
@@ -219,7 +273,10 @@ impl Adapter {
                 self.out.clear();
                 self.out.extend_from_slice(&self.iq[k]);
             }
-            (None, Some(c)) => c.process(&self.iq[0], &self.iq[1], &mut self.out),
+            (None, Some(c)) => {
+                c.set_channel_hz(self.shift_hz);
+                c.process(&self.iq[0], &self.iq[1], &mut self.out)
+            }
             (None, None) => {
                 self.out.clear();
                 self.out.extend_from_slice(&self.iq[0]);

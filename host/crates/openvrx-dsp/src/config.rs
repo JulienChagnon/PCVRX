@@ -140,6 +140,9 @@ pub struct ChannelFilterConfig {
     /// Narrow the filter as C/N drops (threshold extension).
     pub adaptive: bool,
     pub min_cutoff_hz: f32,
+    /// Optional tracking pole after the channel FIR, in Hz.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracking_hz: Option<f32>,
     /// At or below this C/N the cutoff is `min_cutoff_hz`.
     pub cn_lo_db: f32,
     /// At or above this C/N the cutoff is `cutoff_hz`.
@@ -156,6 +159,7 @@ impl Default for ChannelFilterConfig {
             atten_db: 40.0,
             adaptive: true,
             min_cutoff_hz: 2.0e6,
+            tracking_hz: None,
             cn_lo_db: 2.0,
             cn_hi_db: 10.0,
             max_taps: 63,
@@ -234,6 +238,10 @@ pub struct ClickConfig {
     /// (values above pi disable this rule; the default does, because on
     /// synthetic captures it removed as much detail as noise).
     pub dip_impulse_rad: f32,
+    /// Extra margin beyond sync and white, in IRE, for isolated spikes
+    /// during envelope dips. None disables video-based repair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_margin_ire: Option<f32>,
     /// Half width (samples) of the repaired span; tracking demodulators
     /// spread slips wider and use twice this.
     pub half_span: usize,
@@ -248,6 +256,7 @@ impl Default for ClickConfig {
             dip_level: 0.2,
             area_frac: 0.85,
             dip_impulse_rad: 10.0,
+            video_margin_ire: None,
             half_span: 1,
         }
     }
