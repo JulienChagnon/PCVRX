@@ -41,7 +41,7 @@ Usb3Switch fail(std::string *detail, const std::string &why) {
 }
 
 // The switch on an open handle (the caller owns it).
-Usb3Switch switch_mode(libusb_device_handle *h, bool usb3, std::string *detail) {
+Usb3Switch switch_mode(libusb_device_handle *h, bool usb3, std::string *detail, bool force = false) {
   libusb_set_auto_detach_kernel_driver(h, 1);
   if (const int rc = libusb_claim_interface(h, 0); rc != 0)
     return fail(detail, std::string("claim: ") + libusb_error_name(rc)); // held by someone else: left alone
@@ -58,7 +58,7 @@ Usb3Switch switch_mode(libusb_device_handle *h, bool usb3, std::string *detail) 
     pad = r.r32(0xc4);
     if (!(pad & ((3u << 18) | (1u << 20)))) // USB23_SW_MODE / USB3_USB2_TRANSITION
       return Usb3Switch::Unsupported;
-    if (usb3 && ((pad >> 18) & 3) == 2)
+    if (usb3 && ((pad >> 18) & 3) == 2 && !force)
       return Usb3Switch::AlreadyTried;
     if (usb3)
       r.w8(0x10c3, static_cast<uint8_t>(r.r8(0x10c3) & ~1u));
@@ -81,7 +81,8 @@ Usb3Switch switch_mode(libusb_device_handle *h, bool usb3, std::string *detail) 
 
 // The switch both ways: halmac's set_usb_mode_88xx (PAD_CTRL2 USB23_SW_MODE 2 = USB 3, 1 = USB 2), which
 // rtw88 uses for USB 2 -> 3 (plus its 0x10C3 write) and the vendor driver also for 3 -> 2.
-Usb3Switch request_mode(uint16_t pid, int bus, const std::string &port, bool usb3, std::string *detail) {
+Usb3Switch request_mode(uint16_t pid, int bus, const std::string &port, bool usb3, std::string *detail,
+                        bool force = false) {
   if (pid != kPid8812bu)
     return Usb3Switch::Unsupported; // the 8822C is not switched (our 8812CU's efuse forbids it)
   libusb_context *ctx = nullptr;
@@ -109,16 +110,16 @@ Usb3Switch request_mode(uint16_t pid, int bus, const std::string &port, bool usb
   if (const int rc = libusb_open(dev, &h); rc != 0)
     return fail(detail, std::string("open: ") + libusb_error_name(rc));
   std::unique_ptr<libusb_device_handle, void (*)(libusb_device_handle *)> h_guard(h, libusb_close);
-  return switch_mode(h, usb3, detail);
+  return switch_mode(h, usb3, detail, force);
 }
 
 } // namespace
 
-Usb3Switch request_usb3(uint16_t pid, int bus, const std::string &port, std::string *detail) {
-  return request_mode(pid, bus, port, true, detail);
+Usb3Switch request_usb3(uint16_t pid, int bus, const std::string &port, std::string *detail, bool force) {
+  return request_mode(pid, bus, port, true, detail, force);
 }
 
-Usb3Switch request_usb3_fd(int sys_fd, std::string *detail) {
+Usb3Switch request_usb3_fd(int sys_fd, std::string *detail, bool force) {
 #ifdef __ANDROID__
   libusb_set_option(nullptr, LIBUSB_OPTION_NO_DEVICE_DISCOVERY); // (process-wide: as in Session::open)
 #endif
@@ -135,7 +136,7 @@ Usb3Switch request_usb3_fd(int sys_fd, std::string *detail) {
     return Usb3Switch::Unsupported;
   if (libusb_get_device_speed(libusb_get_device(h)) >= LIBUSB_SPEED_SUPER)
     return Usb3Switch::NotNeeded;
-  return switch_mode(h, true, detail);
+  return switch_mode(h, true, detail, force);
 }
 
 Usb3Switch request_usb2(uint16_t pid, int bus, const std::string &port, std::string *detail) {

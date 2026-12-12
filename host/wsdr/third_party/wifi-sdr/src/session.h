@@ -57,7 +57,7 @@ struct OpenOpts {
   int bus = -1;       // optional: only the adapter on this USB bus ...
   std::string port;   // ... and port path ("1", "1.2"); empty = any
   int channel = 36;   // primary 20 MHz channel
-  int bw = 20;        // 20 / 40 / 80
+  int bw = 20;        // 20 / 40 / 80; 5 / 10 (8822B narrowband: also divides the LA clock, StreamCfg::clk_shift)
   int offset = 1;     // devourer ChannelOffset at 40/80 MHz (where the centre sits from the primary; 1: above)
   bool reset = true;  // libusb_reset_device before claim (devourer default)
   bool thermal_track = true; // devourer's ~2 s RF thermal tick; off for timing-critical probes
@@ -86,8 +86,20 @@ public:
   Reg &reg() { return *_reg; }
   bool superspeed() const { return _ss; }
   std::string chip() const { return _chip; }
+  bool thermal_track() const { return _thermal; } // as opened (OpenOpts::thermal_track)
+  // The adapter's permanent MAC from its efuse ("aa:bb:cc:dd:ee:ff"), read once at open: an identity that
+  // stays with the dongle whatever port or host it is plugged into. Empty if devourer could not read it.
+  std::string mac() const { return _mac; }
   // Retune via devourer (full SetMonitorChannel path). channel: the primary; offset as OpenOpts::offset.
   void tune(int channel, int bw = 20, int offset = 1);
+  // Retune for a sweep step: devourer's FastRetune when the width and the primary's offset stay as last
+  // tuned (it then rewrites only the hop's registers; on a band change it falls back to the full channel
+  // set itself), else tune(). MEASURED on the 8822B (evidence/fast-retune/ on branch fast-retune-probe,
+  // PR #37): 0.31 ms instead of 5.7 ms, floors within 0.12 dB of a full tune, 1000 steps without a fault.
+  // Only between stream runs. devourer's FastRetune leaves the gain right (evidence/fastretune-igi/: the
+  // 3.8 dB once seen came from a live-hop replica, not from FastRetune); the level settles within about
+  // 2 ms of a hop. The 8822C/E path is not measured: Receiver uses this on the 8822B only.
+  void hop(int channel, int bw, int offset);
 
 private:
   Logger_t _log;
@@ -95,6 +107,10 @@ private:
   std::unique_ptr<Reg> _reg;
   bool _ss = false;
   std::string _chip;
+  std::string _mac;
+  int _bw = -1, _offset = -1; // as last tuned (-1: unknown, after a tune that failed part-way)
+  bool _j3 = false; // 8822C / 8822E: no narrowband widths (Stream8822c keeps the full LA clock)
+  bool _thermal = true;
 };
 
 } // namespace wsdr

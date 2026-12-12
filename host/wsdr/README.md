@@ -27,7 +27,7 @@ Everything it builds from is in this folder; nothing is downloaded:
 
 | Folder | What | License | Upstream commit |
 |---|---|---|---|
-| `third_party/wifi-sdr` | receive core (`src/`) and the streamer sources (`src/fw/*.S`) | GPL-2.0-only | `f883aaf6497670708b474f601cbb1120e1446ff3` |
+| `third_party/wifi-sdr` | receive core (`src/`) and the streamer sources (`src/fw/*.S`) | GPL-2.0-only | `75aeff6c2ee4be40a54f2cd72a0d53f5dfd49943` |
 | `third_party/devourer` | userspace driver: only the files the RTL8822B/C/E build uses | GPL-2.0-only | `aa669e87aee57629516e8daf8a09a2035e2151e2` |
 | `third_party/libusb` | libusb core and Linux backend | LGPL-2.1-or-later | `v1.0.29` (`15a7ebb4d426c5ce196684347d2b7cafad862626`) |
 | `fw/stream8822b.h`, `stream8822c.h` | the streamers, assembled (`fw/regen.sh`) | GPL-2.0-only | from the wifi-sdr sources above |

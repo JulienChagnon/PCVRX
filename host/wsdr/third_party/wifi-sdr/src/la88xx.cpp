@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <thread>
+#include <utility>
 
 namespace wsdr {
 
@@ -34,11 +35,26 @@ void La8822b::snapshot() {
     uint32_t v = w == 1 ? _r.r8(a) : w == 2 ? _r.r16(a) : _r.r32(a);
     _saved.push_back({{a, w}, v});
   }
+  _fresh = true;
+}
+
+const uint32_t *La8822b::saved32(uint16_t a) const {
+  for (auto &[aw, v] : _saved)
+    if (aw.first == a && aw.second == 4)
+      return &v;
+  return nullptr;
 }
 
 void La8822b::configure(const LaRingCfg &c) {
   if (!saved())
     snapshot();
+  // Read-modify-write of a baseband register; right after snapshot() the kept bits come from it (up to 12
+  // control reads less per stream start; see the header for what that asks of the caller).
+  const bool fresh = std::exchange(_fresh, false);
+  const auto rmw = [&](uint16_t a, uint32_t mask, uint32_t val) {
+    const uint32_t *s = fresh ? saved32(a) : nullptr;
+    _r.w32(a, ((s ? *s : _r.r32(a)) & ~mask) | (val & mask));
+  };
   stop();
   if (c.filter_rx) {
     // MAC RX stays ON: with it off the LA writer freezes (ac54: frozen-ring false positives).
@@ -50,32 +66,31 @@ void La8822b::configure(const LaRingCfg &c) {
     _r.w8(0x0290, 14);
     _r.w8(0x010C, static_cast<uint8_t>(_r.r8(0x010C) & ~4u));
   }
-  if (c.cck_off)
-    _r.m32(0x0808, 1u << 28, 0);
-  if (c.ofdm_off)
-    _r.m32(0x0808, 1u << 29, 0);
+  // 0x808[28] CCK, [29] OFDM: one write for both
+  if (const uint32_t off = (c.cck_off ? 1u << 28 : 0) | (c.ofdm_off ? 1u << 29 : 0))
+    rmw(0x0808, off, 0);
   if (c.no_cca)
-    _r.m32(0x0838, 1u << 1, 1u << 1);
+    rmw(0x0838, 1u << 1, 1u << 1);
   if (c.dbgport_clk)
-    _r.m32(0x198C, 0x7, 0x7);
+    rmw(0x198C, 0x7, 0x7);
   if (c.igi >= 0) {
-    _r.m32(0x0C50, 0x7F, static_cast<uint32_t>(c.igi));
-    _r.m32(0x0E50, 0x7F, static_cast<uint32_t>(c.igi));
+    rmw(0x0C50, 0x7F, static_cast<uint32_t>(c.igi));
+    rmw(0x0E50, 0x7F, static_cast<uint32_t>(c.igi));
   }
   if (c.dfir == 20 || c.dfir == 40 || c.dfir == 80) {
     // phydm_rxdfirpar_by_bw_8822b: 0x948[29:28] / 0x94c[29:28] / 0xc20[31] = 0xe20[31]
     const uint32_t a = c.dfir == 40 ? 1 : 2, b = c.dfir == 20 ? 2 : c.dfir == 40 ? 0 : 1, n20 = c.dfir == 20 ? 1 : 0;
-    _r.m32(0x0948, 0x30000000u, a << 28);
-    _r.m32(0x094C, 0x30000000u, b << 28);
-    _r.m32(0x0C20, 0x80000000u, n20 << 31);
-    _r.m32(0x0E20, 0x80000000u, n20 << 31);
+    rmw(0x0948, 0x30000000u, a << 28);
+    rmw(0x094C, 0x30000000u, b << 28);
+    rmw(0x0C20, 0x80000000u, n20 << 31);
+    rmw(0x0E20, 0x80000000u, n20 << 31);
   }
-  _r.m32(0x08F8, 0x3C00000u, 0);  // dbg header 0
-  _r.m32(0x08B4, 0x80u, 0x80u);   // report update
+  rmw(0x08F8, 0x3C00000u, 0);  // dbg header 0
+  rmw(0x08B4, 0x80u, 0x80u);   // report update
   _r.w32(0x08FC, c.dbg_port);
-  _r.m32(0x095C, 0x80000FFFu,
-         (static_cast<uint32_t>(c.dma_type & 0xF) << 8) | (static_cast<uint32_t>(c.rate_sel & 7) << 5) |
-             3u); // trig sel 3 (REG), edge 0
+  rmw(0x095C, 0x80000FFFu,
+      (static_cast<uint32_t>(c.dma_type & 0xF) << 8) | (static_cast<uint32_t>(c.rate_sel & 7) << 5) |
+          3u); // trig sel 3 (REG), edge 0
 }
 
 SnapInfo La8822b::snap(std::vector<uint64_t> &out, unsigned settle_us, std::vector<uint64_t> *raw) {
@@ -144,11 +159,24 @@ void La8822c::snapshot() {
   _saved.clear();
   for (uint16_t a : kTouchedJ3)
     _saved.push_back({a, _r.r32(a)});
+  _fresh = true;
+}
+
+const uint32_t *La8822c::saved32(uint16_t a) const {
+  for (auto &[sa, v] : _saved)
+    if (sa == a)
+      return &v;
+  return nullptr;
 }
 
 void La8822c::configure(const LaRingCfg &c) {
   if (!saved())
     snapshot();
+  const bool fresh = std::exchange(_fresh, false); // as La8822b::configure
+  const auto rmw = [&](uint16_t a, uint32_t mask, uint32_t val) {
+    const uint32_t *s = fresh ? saved32(a) : nullptr;
+    _r.w32(a, ((s ? *s : _r.r32(a)) & ~mask) | (val & mask));
+  };
   stop();
   if (c.filter_rx) {
     _r.w16(0x0100, static_cast<uint16_t>(_r.r16(0x0100) | 0x8A));
@@ -160,22 +188,22 @@ void La8822c::configure(const LaRingCfg &c) {
     _r.w8(0x010C, static_cast<uint8_t>(_r.r8(0x010C) & ~4u)); // aggregation off: C2H needs it
   }
   if (c.igi >= 0)
-    _r.m32(0x1D70, 0x7F7Fu, static_cast<uint32_t>(c.igi) * 0x101u);
+    rmw(0x1D70, 0x7F7Fu, static_cast<uint32_t>(c.igi) * 0x101u);
   // Fixed gain, Jaguar3 branch of phydm_stop_ic_trx / phydm_dis_cck_trx (rtl88x2cu phydm_api.c):
   // OFDM RX CCA off (no packet detection -> no AGC steps), CCK RxIQ weighting [0,0].
   if (c.no_cca)
-    _r.m32(0x1D58, 0xFF8u, 0x1FFu << 3);
+    rmw(0x1D58, 0xFF8u, 0x1FFu << 3);
   if (c.cck_off)
-    _r.m32(0x1A14, 0x300u, 0x300u);
-  _r.m32(0x07CC, 1u << 30, 0);
-  _r.m32(0x1EB4, 1u << 23, 1u << 23);
-  _r.m32(0x1CF4, 1u << 23, 1u << 23);
-  _r.m32(0x1CE8, (1u << 5) | 0x3C0u | (1u << 15) | 0xF0000u | (1u << 25) | (1u << 26), 0);
+    rmw(0x1A14, 0x300u, 0x300u);
+  rmw(0x07CC, 1u << 30, 0);
+  rmw(0x1EB4, 1u << 23, 1u << 23);
+  rmw(0x1CF4, 1u << 23, 1u << 23);
+  rmw(0x1CE8, (1u << 5) | 0x3C0u | (1u << 15) | 0xF0000u | (1u << 25) | (1u << 26), 0);
   _r.w32(0x1CF0, 0);
-  _r.m32(0x1C3C, 0xFFF00u, (c.dbg_port & 0xFFFu) << 8);
-  _r.m32(0x1CE4, 0xFC03E7FFu,
-         static_cast<uint32_t>(c.dma_type & 0x3F) | (static_cast<uint32_t>(c.rate_sel & 7) << 8) |
-             (3u << 13)); // trig sel 3, MAC-PHY timing 0, edge 0, adv trigger off
+  rmw(0x1C3C, 0xFFF00u, (c.dbg_port & 0xFFFu) << 8);
+  rmw(0x1CE4, 0xFC03E7FFu,
+      static_cast<uint32_t>(c.dma_type & 0x3F) | (static_cast<uint32_t>(c.rate_sel & 7) << 8) |
+          (3u << 13)); // trig sel 3, MAC-PHY timing 0, edge 0, adv trigger off
 }
 
 void La8822c::restore() {

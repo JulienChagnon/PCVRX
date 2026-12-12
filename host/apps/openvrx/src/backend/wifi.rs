@@ -374,7 +374,7 @@ impl WifiRadio {
             sample_rate_hz: stats.map_or(st.fs, |s| s.sample_rate_hz),
             usb_bytes_per_s: if secs > 0.5 { bytes as f64 / secs } else { 0.0 },
             dropped_samples: stats.map_or(0, |s| s.lost_samples) + lines_dropped,
-            dropped_transfers: st.dropped + self.bridge.dropped() + st.restarts,
+            dropped_transfers: st.dropped + st.late_drops + st.stale + self.bridge.dropped() + st.restarts,
             share: 0.0,
         }
     }
@@ -978,6 +978,8 @@ pub fn status_json(s: &Option<WsdrStatus>) -> serde_json::Value {
             "state": s.state, "chip": s.chip, "usb3": s.usb3, "paths": s.paths, "fs": s.fs,
             "centre_hz": s.centre_hz, "freq_hz": s.freq_hz, "agc": s.agc, "gain_db": s.gain_db,
             "banks": s.banks, "restarts": s.restarts, "reopens": s.reopens, "dropped": s.dropped,
+            "late_drops": s.late_drops, "stale": s.stale, "rxdma_pulses": s.rxdma_pulses,
+            "gain_retries": s.gain_retries, "gave_up": s.gave_up,
         }),
         None => serde_json::Value::Null,
     }

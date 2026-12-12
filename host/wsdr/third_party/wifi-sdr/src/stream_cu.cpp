@@ -93,7 +93,9 @@ StreamStats Stream8822c::run(const std::function<bool(const uint8_t *, const Ban
     rx.emplace(r);
     cpu.load(stream8822c_bin, stream8822c_bin_len);
     rx->apply(true); // MAC RX on, no frames accepted
-    la.configure(_c.la);
+    LaRingCfg la_cfg = _c.la;
+    la_cfg.filter_rx = false; // (rx->apply just set the same MAC RX path)
+    la.configure(la_cfg);
     if (_c.synthetic) {
       std::vector<uint8_t> pat(kBankBytes);
       for (int b = 0; b < 2; b++) {

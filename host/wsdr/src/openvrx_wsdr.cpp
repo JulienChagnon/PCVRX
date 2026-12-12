@@ -17,7 +17,9 @@
 //    6 u16 kind    1 = sample bank, 2 = status (JSON text)
 //    8 u32 payload bytes
 //   12 u32 gen     stream run (changes on every restart: reset DSP state)
-//   16 u64 seq     bank number within the run (gaps = banks dropped here)
+//   16 u64 seq     bank number within the run (gaps = banks dropped here,
+//                  by the bridge, by wifi-sdr when the host read them too
+//                  late, or not sent because the chip shipped them stale)
 //   24 f64 fs      sample rate, Hz
 //   32 f64 centre  hardware centre frequency, Hz
 //   40 f64 shift   requested frequency minus centre, Hz (shift the samples
@@ -99,6 +101,11 @@ public:
   // Called from the libusb event thread: never blocks for long.
   void push(const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
     std::unique_lock<std::mutex> l(_m);
+    // A stale bank still holds part of the ring's previous contents (and
+    // the on-chip program's own words): not sent, so its seq is a gap and
+    // OpenVRX treats it as a lost bank (counted in the receiver's status).
+    if (m.stale)
+      return;
     if (_q.size() >= kQueueBanks) {
       _dropped++;
       return;
@@ -409,7 +416,10 @@ int main(int argc, char **argv) {
           << ",\"fs\":" << st.fs << ",\"centre_hz\":" << st.centre_hz << ",\"freq_hz\":" << cur.freq
           << ",\"agc\":" << (cur.agc ? "true" : "false") << ",\"gain_db\":" << cur.gain_db
           << ",\"gain_max\":" << caps.gain_max << ",\"banks\":" << st.banks << ",\"restarts\":" << st.restarts
-          << ",\"reopens\":" << st.reopens << ",\"dropped\":" << queue.dropped() << ",\"error\":\""
+          << ",\"reopens\":" << st.reopens << ",\"dropped\":" << queue.dropped()
+          << ",\"late_drops\":" << st.drops << ",\"stale\":" << st.stale
+          << ",\"rxdma_pulses\":" << st.rxdma_pulses << ",\"gain_retries\":" << st.gain_retries
+          << ",\"gave_up\":\"" << wsdr::rx_gave_up_name(st.gave_up) << "\",\"error\":\""
           << json_escape(st.error) << "\",\"last_fault\":\"" << json_escape(st.last_fault) << "\",\"note\":\""
           << json_escape(note) << "\"}";
         if (!write_status(j.str())) {

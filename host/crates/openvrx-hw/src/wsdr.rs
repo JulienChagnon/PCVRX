@@ -126,6 +126,13 @@ pub struct WsdrStatus {
     pub restarts: u64,
     pub reopens: u64,
     pub dropped: u64,
+    /// Banks lost before the bridge queue, separate from queue overflow.
+    pub late_drops: u64,
+    pub stale: u64,
+    pub rxdma_pulses: u64,
+    pub gain_retries: u64,
+    /// Empty for older bridges, "none" while the receiver keeps trying.
+    pub gave_up: String,
     pub error: String,
     pub last_fault: String,
     /// A standing problem to show ("USB 2 link ...").
@@ -750,5 +757,18 @@ mod tests {
         assert!(s.usb3);
         assert_eq!(s.fs, 20e6);
         assert!(s.error.is_empty());
+        assert_eq!((s.late_drops, s.stale), (0, 0));
+        assert!(s.gave_up.is_empty());
+    }
+
+    #[test]
+    fn status_distinguishes_bank_loss_from_recovery_attempts() {
+        let s: WsdrStatus = serde_json::from_str(
+            r#"{"dropped":1,"late_drops":2,"stale":3,"rxdma_pulses":4,"gain_retries":5,"gave_up":"adapter_lost"}"#,
+        )
+        .unwrap();
+        assert_eq!((s.dropped, s.late_drops, s.stale), (1, 2, 3));
+        assert_eq!((s.rxdma_pulses, s.gain_retries), (4, 5));
+        assert_eq!(s.gave_up, "adapter_lost");
     }
 }

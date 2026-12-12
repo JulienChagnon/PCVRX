@@ -14,7 +14,6 @@ constexpr unsigned kTimeoutMs = 1000;
 constexpr uint16_t kRegPktbufDbgSel = 0x0106; // 0x69 = packet-buffer debug access
 constexpr uint16_t kRegPktbufPage = 0x0140;   // [11:0] = OCP[23:12]
 constexpr uint16_t kWindow = 0x8000;          // 4 KiB window
-constexpr uint16_t kRegDdmaCh0 = 0x1200;      // SA, DA, CTRL (OWN = bit 31)
 } // namespace
 
 std::string hex32(uint32_t v) {
@@ -30,7 +29,7 @@ uint32_t Reg::rd(uint16_t a, int len) {
   int r = libusb_control_transfer(_h, 0xC0, kReq, a, 0, b, static_cast<uint16_t>(len), kTimeoutMs);
   _xfers++;
   if (r != len)
-    throw UsbError("read " + hex32(a) + " failed: " + libusb_error_name(r));
+    throw UsbError("read " + hex32(a) + " failed: " + libusb_error_name(r), r);
   uint32_t v = 0;
   std::memcpy(&v, b, static_cast<size_t>(len));
   return v;
@@ -42,7 +41,7 @@ void Reg::wr(uint16_t a, uint32_t v, int len) {
   int r = libusb_control_transfer(_h, 0x40, kReq, a, 0, b, static_cast<uint16_t>(len), kTimeoutMs);
   _xfers++;
   if (r != len)
-    throw UsbError("write " + hex32(a) + " failed: " + libusb_error_name(r));
+    throw UsbError("write " + hex32(a) + " failed: " + libusb_error_name(r), r);
 }
 
 void Reg::block_read(uint16_t a, void *buf, size_t n) {
@@ -52,7 +51,7 @@ void Reg::block_read(uint16_t a, void *buf, size_t n) {
                                   static_cast<uint16_t>(n), kTimeoutMs);
   _xfers++;
   if (r != static_cast<int>(n))
-    throw UsbError("block read " + hex32(a) + " failed: " + libusb_error_name(r));
+    throw UsbError("block read " + hex32(a) + " failed: " + libusb_error_name(r), r);
 }
 
 void Reg::block_write(uint16_t a, const void *buf, size_t n) {
@@ -63,7 +62,7 @@ void Reg::block_write(uint16_t a, const void *buf, size_t n) {
                                   static_cast<uint16_t>(n), kTimeoutMs);
   _xfers++;
   if (r != static_cast<int>(n))
-    throw UsbError("block write " + hex32(a) + " failed: " + libusb_error_name(r));
+    throw UsbError("block write " + hex32(a) + " failed: " + libusb_error_name(r), r);
 }
 
 void Reg::sram_read(uint32_t ocp, void *buf, size_t n) {

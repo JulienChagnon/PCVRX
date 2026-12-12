@@ -24,8 +24,8 @@ struct LaRingCfg {
   bool ofdm_off = false;     // 0x808[29] = 0: OFDM block off. MEASURED: freezes the LA writer — do not use
   bool no_cca = false;       // 0x838[1] = 1: OFDM RX CCA off (phydm_stop_ic_trx) -> no AGC events
   int dfir = 0;              // 20/40/80: RX DFIR as vendor phydm_rxdfirpar_by_bw_8822b (0x948/0x94c/0xc20/0xe20);
-                             // 0 = leave. devourer always writes the BW20 set, which limits dma 0/1 to ~+-10 MHz
-                             // (and doubles every sample at rate_sel 0) at every channel width. MEASURED.
+                             // 0 = leave devourer's (the channel width's set since OpenIPC/devourer#497). 20 limits
+                             // dma 0/1 to ~+-10 MHz (and doubles every sample at rate_sel 0) at any width. MEASURED.
 };
 
 struct SnapInfo {
@@ -43,6 +43,9 @@ public:
 
   explicit La8822b(Reg &r) : _r(r) {}
   void snapshot();           // save every register configure()/arm() touches
+  // The first configure() after snapshot() takes the bits it keeps of the baseband registers from the
+  // snapshot instead of reading each again, so nothing may write those registers in between (the streams'
+  // CPU load and C2hRxPath::apply touch others). Later calls, such as a stream's start retries, read them.
   void configure(const LaRingCfg &c);
   void arm() { _r.w8(0x07C0, 0xCB); } // enable | poll | MAC-trigger mode | REG trigger, never fired
   void stop() { _r.w8(0x07C0, 0x00); }
@@ -55,8 +58,11 @@ public:
   SnapInfo snap(std::vector<uint64_t> &out, unsigned settle_us, std::vector<uint64_t> *raw = nullptr);
 
 private:
+  const uint32_t *saved32(uint16_t a) const; // a 32-bit register's snapshot value, if it has one
+
   Reg &_r;
   std::vector<std::pair<std::pair<uint16_t, int>, uint32_t>> _saved; // ((addr, width), value)
+  bool _fresh = false; // snapshot() taken and no configure() since
 };
 
 // The 8822C (Jaguar3) dialect of the same free-running ring (devourer LaCapture setup_bb /
@@ -74,15 +80,18 @@ public:
 
   explicit La8822c(Reg &r) : _r(r) {}
   void snapshot();
-  void configure(const LaRingCfg &c);
+  void configure(const LaRingCfg &c); // as La8822b's: the first after snapshot() takes the kept bits from it
   void arm() { _r.w8(0x07C0, 0xCB); }
   void stop() { _r.w8(0x07C0, 0x00); }
   void restore();
   bool saved() const { return !_saved.empty(); }
 
 private:
+  const uint32_t *saved32(uint16_t a) const;
+
   Reg &_r;
   std::vector<std::pair<uint16_t, uint32_t>> _saved; // 32-bit (addr, value)
+  bool _fresh = false;
 };
 
 } // namespace wsdr
