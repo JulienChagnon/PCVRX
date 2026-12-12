@@ -169,8 +169,26 @@ Wiring tables: `docs/HARDWARE.md`. Board pinouts: `docs/PINOUTS.md`.
     openvrx-cli decode  REC [OUT_DIR] [FRAMES]   decoded frames as PNG
     openvrx-cli record  OUT_BASE --lanes 4x4top --clk 9 [--seconds 5] [--mhz 5880] [--gain 56]
     openvrx-cli score   REC [--ref REC] [--frames 30] [--skip 10]
+    openvrx-cli lines   REC OUT.csv [--demod polar|lut|ls|pll|ekf] [--burst]
 
 `record` captures FX2-only without the app window; `score` prints one JSON
 line (lock, C/N, clipping, frames, PSNR against a reference recording).
 Attenuation sweeps built on them: `docs/BENCH.md`. Decoded frames and
 recordings stay local.
+
+### Measuring the colour burst
+
+`lines` writes one row per decoded line to `OUT.csv`. Use `src_pos` to
+compare the same part of a recording across demodulators. The default
+demodulator is `polar`.
+
+`--burst` appends `burst_i_ire` and `burst_q_ire` to the usual 16 columns.
+These are the in-phase and quadrature components of the composite signal
+at the NTSC or PAL colour subcarrier, measured before colour tracking.
+The measurement removes the mean of the expected burst window and uses
+its first sample as the phase reference.
+
+For peak amplitude in IRE, use `hypot(burst_i_ire, burst_q_ire)`. For phase
+in radians, use `atan2(burst_q_ire, burst_i_ire)`. Exclude vertical blanking
+lines (`flags & 64`) when comparing picture lines. Noise can produce a
+nonzero amplitude even when the colour decoder cannot lock.

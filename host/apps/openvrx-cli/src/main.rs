@@ -48,13 +48,15 @@
 //! openvrx-cli timeline REC [--window S] [--demod polar|lut|ls|pll|ekf]
 //!                                             the whole recording in S-second rows (default 0.5):
 //!                                             lock, C/N, clipping, relocks, damaged share, USB gaps
-//! openvrx-cli lines REC OUT.csv [--demod polar|lut|ls|pll|ekf]
+//! openvrx-cli lines REC OUT.csv [--demod polar|lut|ls|pll|ekf] [--burst]
 //!                                             one CSV row per line from the DSP: input sample
 //!                                             position, field and line, quality (C/N, noise on the
 //!                                             porch and tip, clicks, power, weight, flags) and the
 //!                                             damaged and severe shares of its mask; then the mean
 //!                                             IRE of the sync tip, back porch and picture (a porch
 //!                                             far from 0 = the tracked blanking level is off)
+//!                                             --burst adds I/Q in peak IRE referenced to the
+//!                                             start of the burst window, before colour tracking
 //! ```
 //! REC is any file of a recording (`NAME.openvrx.json`, `NAME.rx0.bin`) or its base path.
 //! A Wi-Fi adapter recording (two antennas as receivers 0 and 1) is decoded with the antennas
@@ -1002,15 +1004,24 @@ fn data_loss(rec: &Recording) -> DataLoss {
     d
 }
 
-/// Health of a whole recording over time, one row per `--window` seconds
-/// (default 0.5): where a flight lost its picture and why. Time is the
-/// position in the raw file (samples recorded), so a USB gap does not shift
-/// later rows; `gap_ms` is the radio time lost in gaps that began in the
-/// window. The other columns come from the same DSP and video chain as
-/// `score`: lock and C/N and clipping as they stand at the window's end,
-/// relocks during it, and the damaged share of the frames finished in it.
-/// Per-line quality as CSV, to line up the DSP's view of each line with events in the raw
-/// samples (gain writes, clipping, fades) by input sample position.
+/// Complex projection before colour tracking or killing. Remove DC so a
+/// porch offset cannot leak into the rounded burst window.
+fn burst_iq(samples: &[f32], cycles_per_sample: f64) -> (f64, f64) {
+    if samples.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
+    let scale = 2.0 / samples.len() as f64;
+    let mean = samples.iter().map(|&x| x as f64).sum::<f64>() / samples.len() as f64;
+    let (mut i, mut q) = (0.0, 0.0);
+    for (k, &x) in samples.iter().enumerate() {
+        let (s, c) = (std::f64::consts::TAU * cycles_per_sample * k as f64).sin_cos();
+        i += (x as f64 - mean) * c;
+        q -= (x as f64 - mean) * s;
+    }
+    (i * scale, q * scale)
+}
+
+/// Per-line quality as CSV, aligned to input sample positions.
 fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let out = args.first().filter(|a| !a.starts_with("--")).ok_or("lines needs an output CSV path")?;
@@ -1027,10 +1038,12 @@ fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
     let mut r = feed::Feed::open(&rec, 1 << 18)?;
     let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
     let io = |e: std::io::Error| e.to_string();
+    let burst = args.iter().any(|a| a == "--burst");
     writeln!(
         w,
         "src_pos,field_seq,field_line,frame_line,flags,cn_db,noise_ire,clicks,power_db,weight,sync_score,damaged,severe,\
-         tip_ire,porch_ire,picture_ire"
+         tip_ire,porch_ire,picture_ire{}",
+        if burst { ",burst_i_ire,burst_q_ire" } else { "" }
     )
     .map_err(io)?;
     // Mean of a line's samples (IRE) between two times after 0H, in us:
@@ -1081,7 +1094,7 @@ fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
             let damaged = l.damage.iter().filter(|&&d| d != 0).count() as f32 / len;
             let severe = l.damage.iter().filter(|&&d| d >= openvrx_core::damage::SEVERE).count() as f32 / len;
             let q = &l.quality;
-            writeln!(
+            write!(
                 w,
                 "{:.1},{},{},{},{},{:.2},{:.3},{},{:.2},{:.4},{:.3},{:.4},{:.4},{:.1},{:.1},{:.1}",
                 l.src_position,
@@ -1105,6 +1118,12 @@ fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
                 window(l, 12.0, 62.0)
             )
             .map_err(io)?;
+            if burst {
+                let p = l.standard.params();
+                let (i, q) = burst_iq(l.samples.get(p.burst_range()).unwrap_or_default(), p.fsc_per_sample());
+                write!(w, ",{i:.4},{q:.4}").map_err(io)?;
+            }
+            writeln!(w).map_err(io)?;
             count += 1;
         }
     }
@@ -1132,6 +1151,9 @@ fn lines_csv(path: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Health per recording window. The raw sample position excludes USB gaps.
+/// Each row reports lost time, end-of-window lock, C/N and clipping,
+/// relocks during the window and damage in frames finished in it.
 fn timeline(path: &str, args: &[String]) -> Result<(), String> {
     let window: f64 = opt_num(args, "--window", 0.5)?;
     if !(window > 0.0) {
@@ -1225,6 +1247,22 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_projection_rejects_dc_and_recovers_phase() {
+        use openvrx_core::standard::{NTSC, PAL};
+        for p in [&NTSC, &PAL] {
+            let samples: Vec<_> = (0..p.burst_range().len())
+                .map(|k| {
+                    let (s, c) = (std::f64::consts::TAU * p.fsc_per_sample() * k as f64).sin_cos();
+                    (7.0 + 12.0 * c - 16.0 * s) as f32
+                })
+                .collect();
+            let (i, q) = burst_iq(&samples, p.fsc_per_sample());
+            assert!((i - 12.0).abs() < 0.01 && (q - 16.0).abs() < 0.01);
+        }
+        assert!(burst_iq(&[], 0.25).0.is_nan());
+    }
 
     /// An oversampled FM carrier in 7x7 words, with one lane optionally
     /// replaced by noise on a share of the samples (a lane caught mid-change).
