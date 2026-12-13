@@ -302,6 +302,30 @@ fn resample_damage(src: &[u8], t0: f64, step: f64, out: &mut [u8]) {
     }
 }
 
+/// Grades each sample whose luma differs from the mean of its 5-tap horizontal
+/// box (the window clamps at the line ends): more than `thr` (sample units)
+/// grades to at least `damage::NOISY`, more than `click_thr` (when > 0) to at
+/// least `damage::CLICK` (grade = max of the old and the new). The box mean
+/// is the line's local average: an impulse, a dot or a torn-row edge stands
+/// out from it, flat picture and smooth fades do not.
+fn grade_hp(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
+    let n = samples.len();
+    let t2 = thr * thr;
+    let c2 = click_thr * click_thr;
+    for k in 0..n {
+        let a = k.saturating_sub(2);
+        let b = (k + 3).min(n);
+        let m = samples[a..b].iter().sum::<f32>() / (b - a) as f32;
+        let d = samples[k] - m;
+        let d2 = d * d;
+        if click_thr > 0.0 && d2 > c2 {
+            dmg[k] = dmg[k].max(damage::CLICK);
+        } else if d2 > t2 {
+            dmg[k] = dmg[k].max(damage::NOISY);
+        }
+    }
+}
+
 impl Tbc {
     pub fn new(
         cfg: &SyncConfig,
@@ -1379,12 +1403,23 @@ impl Tbc {
     /// A segment at the quantiser floor is `SEVERE` (carrier lost: what the
     /// discriminator makes of it is flat grey and streaks), which the repair
     /// conceals and the diversity combiner all but ignores.
+    ///
+    /// With `fade_enable` and `fade_db` > 0, a second, per-line grading runs on
+    /// the same segments: the median of the segment envelope means is the robust
+    /// reference, and a segment whose mean power sits more than `fade_db` dB
+    /// below it is raised to at least `CLICK`, more than 2 x `fade_db` dB below
+    /// to at least `SEVERE` (grade = max of the old and the new). This catches
+    /// the fade streaks whose per-segment C/N still reads clean because the
+    /// carrier dropped along with the line.
     /// Returns the envelope statistics of the whole line.
     fn grade_segments(&self, dmg: &mut [u8], lo: usize, hi: usize, t0_local: f64, step: f64) -> EnvAcc {
         let grade = self.has_mag && self.cfg.segment_us > 0.0;
         let seg = if grade { (self.us(self.cfg.segment_us as f64) as usize).max(16) } else { hi - lo };
         let clean = self.cfg.segment_clean_db.max(1.0);
+        let fade = self.has_mag && self.cfg.fade_enable && self.cfg.fade_db > 0.0;
         let mut total = EnvAcc::default();
+        // (start, end, envelope mean) of the graded segments, for the fade pass.
+        let mut segs: Vec<(usize, usize, f64)> = Vec::new();
         let mut a = lo;
         while a < hi {
             let b = (a + seg).min(hi);
@@ -1394,6 +1429,9 @@ impl Tbc {
             if !grade || b - a < seg / 2 {
                 a = b;
                 continue;
+            }
+            if fade {
+                segs.push((a, b, acc.mean()));
             }
             let cn = acc.cn_db_q(self.step2);
             if cn < clean {
@@ -1410,6 +1448,37 @@ impl Tbc {
                 }
             }
             a = b;
+        }
+        if fade && segs.len() >= 2 {
+            let mut ms: Vec<f64> = segs.iter().map(|s| s.2).collect();
+            ms.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let n = ms.len();
+            let med = if n % 2 == 1 { ms[n / 2] } else { 0.5 * (ms[n / 2 - 1] + ms[n / 2]) };
+            if med > 0.0 {
+                let ref_db = 10.0 * med.log10();
+                let fd = self.cfg.fade_db as f64;
+                for &(a, b, m) in &segs {
+                    let g = if m <= 0.0 {
+                        damage::SEVERE
+                    } else {
+                        let drop = ref_db - 10.0 * m.log10();
+                        if drop > 2.0 * fd {
+                            damage::SEVERE
+                        } else if drop > fd {
+                            damage::CLICK
+                        } else {
+                            0
+                        }
+                    };
+                    if g != 0 {
+                        let k0 = (((a as f64 - t0_local) / step).ceil().max(0.0)) as usize;
+                        let k1 = ((((b as f64) - t0_local) / step).ceil().max(0.0) as usize).min(dmg.len());
+                        for d in &mut dmg[k0.min(k1)..k1] {
+                            *d = (*d).max(g);
+                        }
+                    }
+                }
+            }
         }
         total
     }
@@ -1509,6 +1578,9 @@ impl Tbc {
                 *s = (*s - blank32) * gain;
             }
             resample_damage(&self.dmg, tl, step, &mut dmg);
+            if self.cfg.hp_enable && self.cfg.hp_ire > 0.0 {
+                grade_hp(&mut dmg, &samples, self.cfg.hp_ire, self.cfg.hp_click);
+            }
         }
 
         // Envelope and clip statistics over the line.
@@ -1652,5 +1724,190 @@ impl Tbc {
             src_line_len: self.p,
             host_ns: ctx.host_ns,
         }
+    }
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::Tbc;
+    use crate::config::SyncConfig;
+    use openvrx_core::damage;
+
+    const FS: f64 = 13.5e6;
+    /// segment_us (4) * 1e-6 * fs: the segment length grade_segments uses.
+    const SEG: usize = 54;
+
+    fn tbc(fade_db: f32, enable: bool) -> Tbc {
+        let mut cfg = SyncConfig::default();
+        cfg.fade_db = fade_db;
+        cfg.fade_enable = enable;
+        Tbc::new(&cfg, FS, None, false, 16, 512, 5.0e6)
+    }
+
+    /// One line of 16 segments of SEG samples each; the segments listed in
+    /// `faded` have envelope mean 0.1 (10 dB below the 1.0 of the others).
+    fn env_line(faded: &[usize]) -> Vec<f32> {
+        let mut env = Vec::with_capacity(16 * SEG);
+        for s in 0..16 {
+            let m = if faded.contains(&s) { 0.1 } else { 1.0 };
+            env.extend(std::iter::repeat(m).take(SEG));
+        }
+        env
+    }
+
+    /// append() the line, then grade it; returns the damage bytes.
+    fn grades(env: &[f32], fade_db: f32, enable: bool, prefill: u8) -> Vec<u8> {
+        let mut t = tbc(fade_db, enable);
+        let video = vec![0.0f32; env.len()];
+        let mut dmg = vec![prefill; env.len()];
+        t.append(0, &video, &[], env, &[]);
+        t.grade_segments(&mut dmg, 0, env.len(), 0.0, 1.0);
+        dmg
+    }
+
+    /// Damage value of segment s, asserting every sample agrees.
+    fn seg(dmg: &[u8], s: usize) -> u8 {
+        let g = dmg[s * SEG];
+        assert!(dmg[s * SEG..(s + 1) * SEG].iter().all(|&x| x == g));
+        g
+    }
+
+    #[test]
+    fn fade_marks_segments_db_below_the_line_median() {
+        let env = env_line(&[12, 13, 14, 15]);
+        // Master switch off: nothing graded.
+        assert!(grades(&env, 6.0, false, 0).iter().all(|&g| g == 0));
+        // D = 6: a 10 dB drop is > D but not > 2D -> CLICK.
+        let d = grades(&env, 6.0, true, 0);
+        for s in 0..12 {
+            assert_eq!(seg(&d, s), 0);
+        }
+        for s in 12..16 {
+            assert_eq!(seg(&d, s), damage::CLICK);
+        }
+        // D = 3: 10 dB > 2D -> SEVERE.
+        let d = grades(&env, 3.0, true, 0);
+        for s in 12..16 {
+            assert_eq!(seg(&d, s), damage::SEVERE);
+        }
+        // D = 12: 10 dB is not > D -> untouched.
+        assert!(grades(&env, 12.0, true, 0).iter().all(|&g| g == 0));
+    }
+
+    #[test]
+    fn fade_reference_is_the_median_of_segment_means() {
+        // 8 segments at 1.0 and 8 at 0.1: the median of the means is 0.55, so
+        // the faded segments sit 7.4 dB below the reference (CLICK at D = 6,
+        // not SEVERE). A max or min reference would grade differently.
+        let env = env_line(&(8..16).collect::<Vec<_>>());
+        let d = grades(&env, 6.0, true, 0);
+        for s in 0..8 {
+            assert_eq!(seg(&d, s), 0);
+        }
+        for s in 8..16 {
+            assert_eq!(seg(&d, s), damage::CLICK);
+        }
+    }
+
+    #[test]
+    fn fade_silent_segments_are_severe_and_grade_takes_the_max() {
+        let mut env = env_line(&[15]);
+        for x in &mut env[15 * SEG..] {
+            *x = 0.0;
+        }
+        // A zero-mean segment is a lost carrier: SEVERE whatever the drop.
+        let d = grades(&env, 6.0, true, 0);
+        assert_eq!(seg(&d, 15), damage::SEVERE);
+        // grade = max(old, new): a pre-filled SEVERE stays, and a clean segment
+        // keeps the pre-fill (the fade pass only raises).
+        let d = grades(&env, 6.0, true, damage::NOISY);
+        assert_eq!(seg(&d, 15), damage::SEVERE);
+        assert_eq!(seg(&d, 0), damage::NOISY);
+    }
+
+    #[test]
+    fn fade_needs_at_least_two_segments() {
+        // A line of one segment has no median to compare against: no fade.
+        let env = env_line(&[15]);
+        let one = &env[..SEG];
+        assert!(grades(one, 6.0, true, 0).iter().all(|&g| g == 0));
+    }
+}
+
+#[cfg(test)]
+mod hp_tests {
+    use super::grade_hp;
+    use openvrx_core::damage;
+
+    fn graded(samples: &[f32], thr: f32, click_thr: f32, prefill: u8) -> Vec<u8> {
+        let mut dmg = vec![prefill; samples.len()];
+        grade_hp(&mut dmg, samples, thr, click_thr);
+        dmg
+    }
+
+    #[test]
+    fn hp_leaves_a_flat_line_and_a_smooth_ramp_alone() {
+        let flat = vec![50.0f32; 64];
+        assert!(graded(&flat, 8.0, 0.0, 0).iter().all(|&g| g == 0));
+        // A linear ramp: the 5-tap box mean of a ramp is its centre value, so
+        // the interior has d = 0; the clamped windows at the ends give d = -1
+        // at worst, below any sensible threshold.
+        let ramp: Vec<f32> = (0..64).map(|k| k as f32).collect();
+        assert!(graded(&ramp, 8.0, 0.0, 0).iter().all(|&g| g == 0));
+    }
+
+    #[test]
+    fn hp_marks_an_impulse_and_the_test_is_strict() {
+        // An impulse of 40 on a flat 50 line: the impulse itself sees
+        // d = 40 - 8 = 32 (the box mean absorbs a fifth of it) and fires;
+        // its four neighbours see d = -8, exactly at thr = 8, and the strict
+        // > leaves them alone.
+        let mut s = vec![50.0f32; 64];
+        s[32] = 90.0;
+        let d = graded(&s, 8.0, 0.0, 0);
+        assert_eq!(d[32], damage::NOISY);
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || k == 32));
+        // A larger impulse (45) lifts the neighbours over the threshold too.
+        let mut s = vec![50.0f32; 64];
+        s[32] = 95.0;
+        let d = graded(&s, 8.0, 0.0, 0);
+        for k in 30..35 {
+            assert_eq!(d[k], damage::NOISY, "sample {k}");
+        }
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || (30..35).contains(&k)));
+    }
+
+    #[test]
+    fn hp_grading_takes_the_max_and_clamps_at_the_line_ends() {
+        let mut s = vec![50.0f32; 64];
+        s[0] = 500.0; // impulse at the very first sample: window clamps to 3 taps
+        s[63] = -500.0;
+        let d = graded(&s, 8.0, 0.0, 0);
+        assert_eq!(d[0], damage::NOISY);
+        assert_eq!(d[63], damage::NOISY);
+        // grade = max(old, new): a pre-filled higher grade stays, and a
+        // pre-filled NOISY elsewhere is kept (the pass only raises).
+        let d = graded(&s, 8.0, 0.0, damage::SEVERE);
+        assert!(d.iter().all(|&g| g == damage::SEVERE));
+        let d = graded(&s, 8.0, 0.0, damage::NOISY);
+        assert!(d.iter().all(|&g| g == damage::NOISY));
+    }
+
+    #[test]
+    fn hp_click_tier_splits_strong_deviations() {
+        // thr 8, click 24. An impulse of 25 (d = 20 at the peak) grades only
+        // the peak NOISY; an impulse of 40 (d = 32) grades it CLICK. The
+        // tier never lowers a higher prefill.
+        let mut s = vec![50.0f32; 64];
+        s[32] = 75.0;
+        let d = graded(&s, 8.0, 24.0, 0);
+        assert_eq!(d[32], damage::NOISY);
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || k == 32));
+        let mut s = vec![50.0f32; 64];
+        s[32] = 90.0;
+        let d = graded(&s, 8.0, 24.0, 0);
+        assert_eq!(d[32], damage::CLICK);
+        let d = graded(&s, 8.0, 24.0, damage::SEVERE);
+        assert!(d.iter().all(|&g| g == damage::SEVERE));
     }
 }

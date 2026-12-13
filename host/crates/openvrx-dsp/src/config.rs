@@ -364,6 +364,31 @@ pub struct SyncConfig {
     /// Segments with an envelope C/N at or above this get no grading;
     /// lower C/N grades linearly up to `damage::NOISY` at 0 dB.
     pub segment_clean_db: f32,
+    /// Fade grading, per line: the median of the segment envelope means is the
+    /// reference; a segment whose mean power sits more than `fade_db` dB below
+    /// the reference is graded at least `damage::CLICK`, more than 2 x
+    /// `fade_db` dB below at least `damage::SEVERE` (grade = max of the old
+    /// and the new). Catches the fades whose per-segment C/N still reads clean
+    /// (the carrier dropped with the line). 0 disables.
+    pub fade_db: f32,
+    /// Master switch for the fade grading above.
+    pub fade_enable: bool,
+    /// High-pass grading, per pixel: a sample whose luma sits more than
+    /// `hp_ire` (sample units) from the mean of its 5-tap horizontal box
+    /// (the window clamps at the line ends) is graded at least
+    /// `damage::NOISY` (grade = max of the old and the new). Catches
+    /// impulse damage (clicks, dots, torn-row edges) that the per-segment
+    /// envelope C/N reads as clean because the carrier is still there.
+    /// 0 disables.
+    pub hp_ire: f32,
+    /// High-pass grading, second tier: a sample whose deviation from the box
+    /// mean exceeds `hp_click` (sample units) is graded at least
+    /// `damage::CLICK` instead of NOISY (grade = max of the old and the
+    /// new). 0 keeps the single NOISY tier. The combiner's diversity repair
+    /// triggers at CLICK, so impulses graded only NOISY are never repaired.
+    pub hp_click: f32,
+    /// Master switch for the high-pass grading above.
+    pub hp_enable: bool,
     /// Lines in a row with no sync pulse of any kind while the carrier is
     /// strong (envelope C/N at least `blind_cn_db`) before the slicer levels
     /// count as lost and the tracker searches again (0 disables). Every
@@ -391,6 +416,11 @@ impl Default for SyncConfig {
             provisional_fields: 2,
             segment_us: 4.0,
             segment_clean_db: 15.0,
+            fade_db: 3.0,
+            fade_enable: true,
+            hp_ire: 32.0,
+            hp_click: 64.0,
+            hp_enable: true,
             blind_lines: 8,
             blind_cn_db: 14.0,
         }
