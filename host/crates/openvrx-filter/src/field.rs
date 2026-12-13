@@ -62,6 +62,7 @@ fn row_value(name: &str, q: &LineQuality) -> f32 {
         "row_timing_err" => q.timing_err,
         "row_clicks" => q.clicks as f32,
         "row_flags" => q.flags.0 as f32,
+        "row_types" => q.types as f32,
         _ => f32::NAN,
     }
 }

@@ -357,6 +357,7 @@ pub fn clean_quality(noise_ire: f32) -> LineQuality {
         power_db: 40.0,
         weight: LineQuality::weight_from_noise(noise_ire),
         flags: LineFlags::BURST_OK,
+        types: 0,
     }
 }
 

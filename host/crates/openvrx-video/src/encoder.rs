@@ -139,6 +139,7 @@ impl CompositeEncoder {
                     power_db: 40.0,
                     weight: LineQuality::weight_from_noise(0.0),
                     flags: LineFlags(0),
+                    types: 0,
                 };
                 if self.line_kind(frame_line) != LineKind::Normal {
                     q.flags.insert(LineFlags::VBI);

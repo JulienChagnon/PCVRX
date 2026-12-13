@@ -28,7 +28,7 @@ pub mod standard;
 
 pub use lanes::{LaneFormat, LanePreset, SampleFormat};
 pub use num_complex::Complex32;
-pub use quality::{damage, LineFlags, LineQuality};
+pub use quality::{damage, dtype, LineFlags, LineQuality};
 pub use records::{
     DemodChunk, Field, Frame, FrameMeta, IqChunk, LineRecord, RawBlock, RxId, YuvField, COMBINED,
 };

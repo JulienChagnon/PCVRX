@@ -649,6 +649,7 @@ impl Combiner {
             inside = c;
         }
         q.clicks = clicks;
+        q.types = lines.iter().map(|l| l.quality.types).fold(0u8, |a, b| a | b);
 
         let rx_out = if contributors >= 2 { COMBINED } else { lines[dominant].rx };
         self.selected = Some(lines[sel_idx].rx);

@@ -24,6 +24,21 @@ pub mod damage {
     pub const LOST: u8 = 255;
 }
 
+/// Damage type bits ([`LineQuality::types`]): what kind of damage a line saw,
+/// not how bad it is (the per-sample damage mask carries severity).
+pub mod dtype {
+    /// A fade-streak segment was graded on this line.
+    pub const FADE: u8 = 1;
+    /// FM clicks (spike, slip, wrap) were detected on this line.
+    pub const CLICK: u8 = 2;
+    /// Sync timing jumped or was flywheeled: a torn row.
+    pub const TORN: u8 = 4;
+    /// The colour burst collapsed into the blanking noise.
+    pub const COLOR: u8 = 8;
+    /// Input samples were lost, or the envelope showed no carrier.
+    pub const LOST: u8 = 16;
+}
+
 /// Line flags (bit set).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -92,6 +107,10 @@ pub struct LineQuality {
     /// Combining weight (inverse noise variance after detection), >= 0.
     pub weight: f32,
     pub flags: LineFlags,
+    /// Damage type bits ([`dtype`]) seen on this line; 0 = none. Defaults to
+    /// 0 when absent, so line records written before this field still load.
+    #[serde(default)]
+    pub types: u8,
 }
 
 impl LineQuality {
@@ -105,6 +124,7 @@ impl LineQuality {
         power_db: f32::NEG_INFINITY,
         weight: 0.0,
         flags: LineFlags(0),
+        types: 0,
     };
 
     /// Weight from a noise estimate: inverse variance, floored so a perfect

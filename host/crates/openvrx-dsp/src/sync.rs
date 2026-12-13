@@ -41,7 +41,7 @@ use crate::cn::EnvAcc;
 use crate::config::SyncConfig;
 use crate::filters::InterpTable;
 use openvrx_core::{
-    damage, FieldParity, LineFlags, LineQuality, LineRecord, RxId, StandardParams, VideoStandard,
+    damage, dtype, FieldParity, LineFlags, LineQuality, LineRecord, RxId, StandardParams, VideoStandard,
 };
 use std::collections::VecDeque;
 
@@ -301,6 +301,10 @@ fn resample_damage(src: &[u8], t0: f64, step: f64, out: &mut [u8]) {
         };
     }
 }
+
+/// Burst-window variance below this multiple of the blanking noise variance
+/// counts as colour lost (a locked burst sits far above the noise).
+const BURST_LOST_RATIO: f64 = 3.0;
 
 /// Grades each sample whose luma differs from the mean of its 5-tap horizontal
 /// box (the window clamps at the line ends): more than `thr` (sample units)
@@ -1412,7 +1416,7 @@ impl Tbc {
     /// the fade streaks whose per-segment C/N still reads clean because the
     /// carrier dropped along with the line.
     /// Returns the envelope statistics of the whole line.
-    fn grade_segments(&self, dmg: &mut [u8], lo: usize, hi: usize, t0_local: f64, step: f64) -> EnvAcc {
+    fn grade_segments(&self, dmg: &mut [u8], lo: usize, hi: usize, t0_local: f64, step: f64) -> (EnvAcc, bool) {
         let grade = self.has_mag && self.cfg.segment_us > 0.0;
         let seg = if grade { (self.us(self.cfg.segment_us as f64) as usize).max(16) } else { hi - lo };
         let clean = self.cfg.segment_clean_db.max(1.0);
@@ -1449,6 +1453,7 @@ impl Tbc {
             }
             a = b;
         }
+        let mut fade_hit = false;
         if fade && segs.len() >= 2 {
             let mut ms: Vec<f64> = segs.iter().map(|s| s.2).collect();
             ms.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
@@ -1471,6 +1476,7 @@ impl Tbc {
                         }
                     };
                     if g != 0 {
+                        fade_hit = true;
                         let k0 = (((a as f64 - t0_local) / step).ceil().max(0.0)) as usize;
                         let k1 = ((((b as f64) - t0_local) / step).ceil().max(0.0) as usize).min(dmg.len());
                         for d in &mut dmg[k0.min(k1)..k1] {
@@ -1480,7 +1486,7 @@ impl Tbc {
                 }
             }
         }
-        total
+        (total, fade_hit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1587,18 +1593,18 @@ impl Tbc {
         let lo = ((t0 - base).max(0.0) as usize).min(vlen);
         let hi = ((t1 - base).max(0.0) as usize).min(vlen);
         // Segment grading and the line statistics share one pass.
-        let (acc, clipped, silent) = if all_lost {
+        let (acc, clipped, silent, fade_hit) = if all_lost {
             // The fill has no envelope and no clipping.
             let acc = EnvAcc {
                 n: (hi - lo) as u64,
                 ..EnvAcc::default()
             };
-            (acc, false, true)
+            (acc, false, true, false)
         } else {
-            let acc = self.grade_segments(&mut dmg, lo, hi, t0 - base, step);
+            let (acc, fade_hit) = self.grade_segments(&mut dmg, lo, hi, t0 - base, step);
             let clipped = self.clip[lo..hi].iter().fold(0u8, |a, &c| a | c) != 0;
             let silent = !self.env[lo..hi].iter().fold(false, |a, &e| a | (e != 0.0));
-            (acc, clipped, silent)
+            (acc, clipped, silent, fade_hit)
         };
         let ratio = acc.ratio();
         let cn_db = if !self.has_mag || silent { f32::NAN } else { acc.cn_db_q(self.step2) };
@@ -1638,6 +1644,35 @@ impl Tbc {
         let first_act = par.first_active_field_line(parity);
         if field_line < first_act || field_line >= first_act + par.active_lines_per_field as usize {
             flags.insert(LineFlags::VBI);
+        }
+
+        // Damage type bits: what kind of damage, not how bad (the mask carries
+        // severity). CLICK counts the demodulator's own click events; TORN a
+        // sync jump or flywheel; LOST dropped samples or no carrier; FADE a
+        // graded fade streak; COLOR a burst collapsed into the blanking noise.
+        let color_lost = {
+            let flat = self.blank_flat_var(t0, &par);
+            let burst = self.mean_range(t0 + self.us(par.burst_start_us), t0 + self.us(Self::burst_end_us(&par)));
+            match (burst, flat) {
+                (Some(b), Some(f)) => b.1 < f * BURST_LOST_RATIO,
+                _ => false,
+            }
+        };
+        let mut types = 0u8;
+        if clicks > 0 {
+            types |= dtype::CLICK;
+        }
+        if flags.contains(LineFlags::FLYWHEEL) || flags.contains(LineFlags::RELOCK) {
+            types |= dtype::TORN;
+        }
+        if flags.contains(LineFlags::SAMPLES_LOST) || flags.contains(LineFlags::NO_CARRIER) {
+            types |= dtype::LOST;
+        }
+        if fade_hit {
+            types |= dtype::FADE;
+        }
+        if color_lost {
+            types |= dtype::COLOR;
         }
 
         // Noise on flat grid regions.
@@ -1684,6 +1719,7 @@ impl Tbc {
             power_db: (10.0 * acc.mean().max(1e-12).log10()) as f32,
             weight,
             flags,
+            types,
         };
         let field_seq = self.field_seq;
         LineRecord {
