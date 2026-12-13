@@ -485,6 +485,8 @@ pub struct RxDspConfig {
     pub clicks: ClickConfig,
     pub deemphasis: DeemphasisConfig,
     pub video_lpf: VideoLpfConfig,
+    /// Supply separate colour samples for adaptive 40 MS/s reception.
+    pub split_chroma: bool,
     pub sync: SyncConfig,
     pub resampler: ResamplerConfig,
     pub spectrum: SpectrumConfig,
@@ -517,6 +519,7 @@ impl Default for RxDspConfig {
             clicks: ClickConfig::default(),
             deemphasis: DeemphasisConfig::default(),
             video_lpf: VideoLpfConfig::default(),
+            split_chroma: false,
             sync: SyncConfig::default(),
             resampler: ResamplerConfig::default(),
             spectrum: SpectrumConfig::default(),

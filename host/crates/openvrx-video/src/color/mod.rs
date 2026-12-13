@@ -30,6 +30,7 @@
 //! exactly the same output as a whole-field call.
 
 pub mod burst;
+mod split;
 pub mod transform;
 
 use crate::util::{RowsMut, box5_into, design_bandpass, design_lowpass, dilate_u8, scratch, scratch_any, smoothstep};
@@ -150,6 +151,7 @@ struct Kernel {
     active: Range<usize>,
     bp: Vec<f32>,
     lp: Vec<f32>,
+    narrow_lp: Vec<f32>,
     osc_c: Vec<f32>,
     osc_s: Vec<f32>,
     /// Lines between a line and its inverted-chroma neighbour (comb).
@@ -211,6 +213,7 @@ pub struct ColorDecoder {
     k: Kernel,
     cfg: ColorConfig,
     tracker: BurstTracker,
+    pub(crate) split: split::Split,
     burst_core: Range<usize>,
     history: VecDeque<HistField>,
     work: Option<FieldWork>,
@@ -240,6 +243,7 @@ impl ColorDecoder {
         ColorDecoder {
             k,
             cfg: cfg.clone(),
+            split: split::Split::new(tracker.clone()),
             tracker,
             burst_core: core,
             history: VecDeque::new(),
@@ -308,6 +312,7 @@ impl ColorDecoder {
 
     pub fn reset(&mut self) {
         self.tracker.reset();
+        self.split.reset();
         self.history.clear();
         self.work = None;
         self.last_key = None;
@@ -329,6 +334,7 @@ impl ColorDecoder {
         };
         if !continuous {
             self.tracker.unlock();
+            self.split.reset();
         }
         let lines = field.lines;
         let first = p.first_active_field_line(field.parity);
@@ -406,6 +412,7 @@ impl ColorDecoder {
         wk.bp_done = 0;
         wk.lc.resize(lines, LineColor::default());
         wk.lc_done = 0;
+        self.split.begin(active_lines);
         wk.y_raw.resize(n_dec * w, 0.0);
         wk.u_raw.resize(n_dec * wu, 0.0);
         wk.v_raw.resize(n_dec * wu, 0.0);
@@ -481,6 +488,9 @@ impl ColorDecoder {
                 lc.sep = 0.0;
             }
             work.lc[n] = lc;
+            if !k.mono && !field.chroma_input.is_empty() {
+                self.split.step(field, n, work.first, k, self.burst_core.clone());
+            }
             work.lc_done += 1;
         }
 
@@ -737,6 +747,7 @@ impl Kernel {
             dilate: (bp.len() / 2 + lp.len() / 2) / 2,
             bp,
             lp,
+            narrow_lp: design_lowpass(cfg.chroma_bandwidth_hz.min(550_000.0) as f64 / rate, 31),
             osc_c,
             osc_s,
             comb_dist: if p.standard == VideoStandard::Pal { 2 } else { 1 },
@@ -930,8 +941,9 @@ impl Kernel {
         let un = u_out.len();
         let mut zr = scratch_any(un);
         let mut zi = scratch_any(un);
-        crate::util::fir_range(&mc, &self.lp, ustart..ustart + un, &mut zr);
-        crate::util::fir_range(&ms, &self.lp, ustart..ustart + un, &mut zi);
+        let lp = if lc.narrow { &self.narrow_lp } else { &self.lp };
+        crate::util::fir_range(&mc, lp, ustart..ustart + un, &mut zr);
+        crate::util::fir_range(&ms, lp, ustart..ustart + un, &mut zi);
         {
             let (zr, zi, v_out) = (&zr[..un], &zi[..un], &mut v_out[..un]);
             let vs = lc.vswitch;

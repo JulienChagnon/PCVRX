@@ -42,6 +42,52 @@ fn same(a: &Frame, b: &Frame) -> bool {
 }
 
 #[test]
+fn split_chroma_keeps_stock_repair_and_returns_to_stock() {
+    for std in VideoStandard::ALL {
+        let (recs, _) = lines(std, 8);
+        for cfg in [VideoConfig::low_latency(std), VideoConfig::balanced(std), VideoConfig::quality(std)] {
+            let mut stock = VideoPipeline::new(&cfg);
+            let mut split = VideoPipeline::new(&cfg);
+            let mut changed = false;
+            let mut strong = false;
+            for mut line in recs.iter().cloned() {
+                let seq = line.field_seq;
+                line.quality.cn_db = match seq {
+                    0 | 1 => 0.0,
+                    2..=4 => 5.0,
+                    _ => 20.0,
+                };
+                let wide = line.samples.clone();
+                if seq <= 4 {
+                    line.samples[std.params().burst_range()].fill(0.0);
+                }
+                let a = stock.push_combined_line(&line);
+                line.chroma_input = Some(wide);
+                let b = split.push_combined_line(&line);
+                assert_eq!(a.updated_rows, b.updated_rows);
+                assert_eq!(a.frames_completed.len(), b.frames_completed.len());
+                for (x, y) in a.frames_completed.iter().zip(&b.frames_completed) {
+                    assert_eq!(x.damage, y.damage);
+                    assert!(x.y == y.y);
+                    match x.meta.field_seq {
+                        0 | 1 => assert!(same(x, y)),
+                        2..=4 => changed |= x.u != y.u,
+                        7 => {
+                            strong = true;
+                            if cfg.denoise.temporal == openvrx_video::denoise::TemporalMode::Off {
+                                assert!(same(x, y));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(changed && strong);
+        }
+    }
+}
+
+#[test]
 fn streaming_equals_field_mode() {
     for std in VideoStandard::ALL {
         let (recs, _) = lines(std, 8);

@@ -515,6 +515,43 @@ fn diag_gate_wobble() {
 }
 
 #[test]
+fn split_chroma_preserves_timing_and_levels_across_gaps() {
+    for standard in VideoStandard::ALL {
+        let spec = SigSpec {
+            standard,
+            picture: Picture::Bars,
+            burst: true,
+            sample_format: SampleFormat::from_preset(LanePreset::I8Q8, 6),
+            ..SigSpec::default()
+        };
+        let replay = |split_chroma| {
+            let mut cfg = cfg_for(&spec);
+            cfg.split_chroma = split_chroma;
+            let mut r = run(spec.clone(), cfg, secs(&spec, 0.06), 8192);
+            for gap in [3000, 2_000_000] {
+                r.dsp.mark_gap(gap);
+                let _ = r.gen.next(gap as usize);
+                feed(&mut r, secs(&spec, 0.06), 8192);
+            }
+            r.lines
+        };
+        let control = replay(false);
+        let split = replay(true);
+        assert!(control.len() > 1000);
+        assert_eq!(control.len(), split.len());
+        for (a, b) in control.iter().zip(&split) {
+            assert_eq!(a.src_position, b.src_position);
+            assert_eq!(a.samples, b.samples);
+            assert_eq!(a.damage, b.damage);
+            assert_eq!(a.quality.flags, b.quality.flags);
+            assert!(a.chroma_input.is_none());
+            let len = b.chroma_input.as_ref().unwrap().len();
+            assert!(len == a.samples.len() || len == standard.params().burst_range().len());
+        }
+    }
+}
+
+#[test]
 fn recovers_from_usb_gaps() {
     let spec = SigSpec {
         cn_db: Some(30.0),

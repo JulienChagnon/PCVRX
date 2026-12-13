@@ -519,7 +519,13 @@ impl InterpTable {
     /// `out`; positions without full reach get `fill`. Returns how many
     /// samples needed the fill.
     pub fn resample(&self, x: &[f32], t0: f64, step: f64, out: &mut [f32], fill: f32) -> usize {
-        resample_kernel(&self.table, self.taps, self.phases, x, t0, step, out, fill)
+        resample_kernel(&self.table, self.taps, self.phases, x, t0, step, out, fill, None)
+    }
+
+    /// The colour-only kernel can group the 32 coefficients in pairs.
+    /// Preserve the usual accumulation order for custom TBC tap counts.
+    pub(crate) fn resample_chroma(&self, x: &[f32], t0: f64, step: f64, start: usize, out: &mut [f32], fill: f32) {
+        resample_kernel(&self.table, self.taps, self.phases, x, t0, step, out, fill, Some(start));
     }
 }
 
@@ -539,6 +545,7 @@ dispatch! {
         step: f64,
         out: &mut [f32],
         fill: f32,
+        chroma_start: Option<usize>,
     ) -> usize {
         let half = taps / 2;
         let mut missing = 0;
@@ -547,6 +554,8 @@ dispatch! {
         let hi = x.len() as i64 - half as i64 - 1;
         let mut pos = (t0 * FX).round() as i64;
         let st = (step * FX).round() as i64;
+        // Advance by exactly the same quantised increment as a complete row.
+        pos += st * chroma_start.unwrap_or(0) as i64;
         for o in out.iter_mut() {
             let i = pos >> 32;
             let frac = (pos & 0xffff_ffff) as u64;
@@ -562,6 +571,16 @@ dispatch! {
                 let c: &[f32; 16] = table[p * 16..p * 16 + 16].try_into().expect("16 taps");
                 let s: &[f32; 16] = x[iu - 7..iu + 9].try_into().expect("16 taps");
                 *o = dot16(c, s);
+            } else if chroma_start.is_some() && taps == 32 {
+                let c = &table[p * 32..p * 32 + 32];
+                let s = &x[iu - 15..iu + 17];
+                let mut acc = [0.0f32; 8];
+                for j in 0..8 {
+                    acc[j] = (c[j] * s[j] + c[j + 8] * s[j + 8])
+                        + (c[j + 16] * s[j + 16] + c[j + 24] * s[j + 24]);
+                }
+                let b = [acc[0] + acc[4], acc[1] + acc[5], acc[2] + acc[6], acc[3] + acc[7]];
+                *o = (b[0] + b[2]) + (b[1] + b[3]);
             } else {
                 let c = &table[p * taps..p * taps + taps];
                 let s = &x[iu + 1 - half..iu + 1 + half];
@@ -588,6 +607,24 @@ pub use crate::vmath::dot;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_slice_matches_full_row() {
+        let table = InterpTable::new(32, 256, 5.25e6 / 40e6, 5.0);
+        let data: Vec<_> = (0..3000).map(|i| (i as f32 * 0.73).sin()).collect();
+        for standard in openvrx_core::VideoStandard::ALL {
+            let p = standard.params();
+            let range = p.burst_range();
+            let mut row = vec![0.0; p.samples_per_line];
+            let mut burst = vec![0.0; range.len()];
+            for start in [-230.27, 31.001953125, 32.99999999, 2770.5] {
+                let step = 2542.217497 / row.len() as f64;
+                table.resample_chroma(&data, start, step, 0, &mut row, -3.0);
+                table.resample_chroma(&data, start, step, range.start, &mut burst, -3.0);
+                assert_eq!(burst, row[range.clone()]);
+            }
+        }
+    }
 
     #[test]
     fn lowpass_meets_spec() {

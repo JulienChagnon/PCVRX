@@ -82,6 +82,8 @@ pub struct LineColor {
     pub vswitch: f32,
     /// Chroma gain: ACC times the colour-killer level.
     pub gain: f32,
+    /// Use the reduced chroma bandwidth during a fade.
+    pub narrow: bool,
     /// Luma/chroma separation level (0 = monochrome, full-band luma).
     pub sep: f32,
 }
@@ -93,6 +95,30 @@ pub struct TrackerConfig {
     pub killer: bool,
     /// Expected line-to-line phase jitter left by the time-base corrector.
     pub line_jitter_deg: f64,
+}
+
+/// Cumulative replay experiments. Keep the shipped decoder as the control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trial {
+    Control,
+    Predict,
+    Hysteresis,
+    Adaptive,
+}
+
+impl Trial {
+    fn selected() -> Self {
+        match std::env::var("OPENVRX_COLOR_TRIAL").as_deref() {
+            Ok("1") => Self::Predict,
+            Ok("2") => Self::Hysteresis,
+            Ok("3") => Self::Adaptive,
+            _ => Self::Control,
+        }
+    }
+
+    fn hysteresis(self) -> bool {
+        matches!(self, Self::Hysteresis | Self::Adaptive)
+    }
 }
 
 /// Burst PLL, ACC and colour killer state.
@@ -123,6 +149,8 @@ pub struct BurstTracker {
     acc_gain: f64,
     color_level: f64,
     sep_level: f64,
+    trial: Trial,
+    missing: u32,
 }
 
 impl BurstTracker {
@@ -150,6 +178,8 @@ impl BurstTracker {
             acc_gain: 1.0,
             color_level: 0.0,
             sep_level: 0.0,
+            trial: Trial::selected(),
+            missing: 0,
         }
     }
 
@@ -216,6 +246,7 @@ impl BurstTracker {
             }
             let presence = self.amp_avg / self.nominal_amp;
             let usable = b.clean && amp > 0.2 * self.nominal_amp;
+            self.missing = if usable { 0 } else { self.missing.saturating_add(1) };
             let theta = b.arg();
             if self.standard == VideoStandard::Pal {
                 let mut pair_vote = None;
@@ -278,7 +309,9 @@ impl BurstTracker {
                         self.p00 = r;
                         self.p01 = 0.0;
                         self.big_errors = 0;
-                    } else {
+                    } else if self.trial == Trial::Control || self.big_errors == 0 {
+                        // In the trials, coast through isolated outliers. Four
+                        // consecutive large innovations still trigger reacquisition above.
                         let s = self.p00 + r;
                         let k0 = self.p00 / s;
                         let k1 = self.p01 / s;
@@ -291,7 +324,7 @@ impl BurstTracker {
                         self.p01 = p01;
                         self.p11 = p11.max(1e-8);
                     }
-                    let e = innov.min(PI / 2.0);
+                    let e = if self.trial == Trial::Control { innov } else { innov.abs() }.min(PI / 2.0);
                     self.err_var += (e * e - self.err_var) / 32.0;
                 }
             } else {
@@ -306,8 +339,21 @@ impl BurstTracker {
             }
             if self.cfg.killer {
                 let rms = self.err_var.sqrt().to_degrees();
-                let t_color = smoothstep(0.12, 0.25, presence as f32) as f64
-                    * (1.0 - smoothstep(15.0, 35.0, rms as f32) as f64);
+                let (lo, hi) = if !self.trial.hysteresis() {
+                    (15.0, 35.0)
+                } else if self.color_level > 0.25 {
+                    (20.0, 48.0)
+                } else {
+                    (18.0, 43.0)
+                };
+                // Damaged lines freeze the amplitude estimate. Limit how long
+                // that stale estimate alone can sustain colour outside VBI.
+                let t_color = if self.trial.hysteresis() && self.missing > 8 {
+                    0.0
+                } else {
+                    smoothstep(0.12, 0.25, presence as f32) as f64
+                    * (1.0 - smoothstep(lo, hi, rms as f32) as f64)
+                };
                 let t_sep = smoothstep(0.08, 0.16, presence as f32) as f64;
                 self.color_level += (t_color - self.color_level) / 32.0;
                 self.sep_level += (t_sep - self.sep_level) / 32.0;
@@ -328,6 +374,7 @@ impl BurstTracker {
             phase: self.phase as f32,
             vswitch: vsw as f32,
             gain: (self.acc_gain * self.color_level) as f32,
+            narrow: self.trial == Trial::Adaptive && self.color_level < 0.9,
             sep: self.sep_level as f32,
         }
     }
@@ -387,6 +434,60 @@ mod tests {
             }
             // ACC compensates the 0.8 burst level.
             assert!((last.gain - 1.25).abs() < 0.02, "gain {}", last.gain);
+        }
+    }
+
+    #[test]
+    fn fade_tracking() {
+        for p in [&NTSC, &PAL] {
+            for trial in [Trial::Control, Trial::Predict, Trial::Hysteresis, Trial::Adaptive] {
+                let cfg = TrackerConfig {
+                    acc: true,
+                    killer: true,
+                    line_jitter_deg: 4.0,
+                };
+                let mut tracker = BurstTracker::new(p, 32, cfg);
+                tracker.trial = trial;
+                let advance = tracker.advance;
+                let mut squared = 0.0;
+                let mut false_gain = 0.0;
+                let mut recovery = None;
+                let mut seed = 31u32;
+                for n in 0..1600 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let random = seed as f64 / u32::MAX as f64 * 2.0 - 1.0;
+                    let phase = (advance + 0.002) * n as f64;
+                    let vs = if n % 2 == 0 { 1.0 } else { -1.0 };
+                    // Intermittent phase impulses, flagged dropout, then
+                    // random-phase interference with no true colour reference.
+                    let error = match n {
+                        200..600 if n % 9 == 0 => 2.2,
+                        200..600 => random * 0.3,
+                        800..1400 => random * PI,
+                        _ => 0.0,
+                    };
+                    let mut b = synth(p, phase + error, vs, p.burst_ire as f64);
+                    b.clean = !(600..800).contains(&n);
+                    let line = tracker.step(Some(b), 6.0);
+                    if (200..600).contains(&n) {
+                        squared += wrap_pi(line.phase as f64 - phase).to_degrees().powi(2);
+                    }
+                    if n == 799 && trial.hysteresis() {
+                        assert!(line.gain < 0.01);
+                    }
+                    if (1000..1400).contains(&n) {
+                        false_gain += line.gain / 400.0;
+                    }
+                    if n >= 1400 && line.gain >= 0.5 && recovery.is_none() {
+                        recovery = Some(n - 1400);
+                    }
+                }
+                let rms = (squared / 400.0).sqrt();
+                eprintln!("{:?} {trial:?} rms {rms:.2} false gain {false_gain:.5} recovery {recovery:?}", p.standard);
+                if trial != Trial::Control {
+                    assert!(rms < 12.0 && false_gain < 0.01 && recovery.is_some());
+                }
+            }
         }
     }
 

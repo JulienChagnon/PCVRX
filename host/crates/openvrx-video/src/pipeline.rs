@@ -484,6 +484,8 @@ impl VideoPipeline {
         if rows > w.di_rows {
             let target = if denoise_on { &mut self.di_frame } else { &mut self.current };
             d.render_rows(&w.rep, w.di_rows..rows, target, par);
+            let off = deinterlace::row_offset(self.cfg.deinterlace, self.cfg.standard, w.parity);
+            self.color.split.apply(target, w.di_rows..rows, off);
             if !denoise_on {
                 updated = Some(w.di_rows..rows);
             }
@@ -550,6 +552,8 @@ impl VideoPipeline {
             Deint::Past(d) => {
                 let target = if denoise_on { &mut self.di_frame } else { &mut self.current };
                 d.render_rows(&rep, w.di_rows..h, target, par);
+                let off = deinterlace::row_offset(self.cfg.deinterlace, self.cfg.standard, rep.parity);
+                self.color.split.apply(target, w.di_rows..h, off);
                 target.meta = openvrx_core::FrameMeta {
                     standard: Some(rep.standard),
                     seq: 0,

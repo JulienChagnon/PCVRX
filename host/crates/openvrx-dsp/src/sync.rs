@@ -143,6 +143,9 @@ pub struct Tbc {
     std_override: Option<VideoStandard>,
     invert: bool,
     interp: InterpTable,
+    chroma: Option<(InterpTable, Vec<f32>)>,
+    chroma_gate: openvrx_core::records::ChromaGate,
+    chroma_key: Option<(u64, FieldParity, VideoStandard)>,
     hz_lpf_frac: f64,
     // History.
     base: u64,
@@ -316,6 +319,9 @@ impl Tbc {
             std_override,
             invert,
             interp: InterpTable::new(taps.max(8), phases.max(64), 0.47, 7.0),
+            chroma: None,
+            chroma_gate: Default::default(),
+            chroma_key: None,
             hz_lpf_frac: (2.0 * lpf_cutoff_hz / fs).clamp(0.05, 1.0),
             base: 0,
             v: Vec::new(),
@@ -445,6 +451,15 @@ impl Tbc {
     /// Appends samples starting at absolute index `start`. Samples before
     /// the current end are dropped (overlap after a pipeline restart).
     pub fn append(&mut self, start: u64, video: &[f32], dmg: &[u8], env: &[f32], clip: &[u8]) {
+        self.append_pair(start, video, dmg, env, clip, None);
+    }
+
+    pub(crate) fn enable_chroma(&mut self, phases: usize) {
+        // Fuse anti-alias filtering and interpolation at the output grid rate.
+        self.chroma = Some((InterpTable::new(32, phases.max(64), 5.25e6 / self.fs, 5.0), Vec::new()));
+    }
+
+    pub(crate) fn append_pair(&mut self, start: u64, video: &[f32], dmg: &[u8], env: &[f32], clip: &[u8], side: Option<&[f32]>) {
         let end = self.end();
         if self.v.is_empty() && start > end {
             self.base = start;
@@ -462,6 +477,9 @@ impl Tbc {
             self.fill_lost(hole);
         }
         let sg = self.sign();
+        if let Some((_, data)) = &mut self.chroma {
+            data.extend(side.unwrap_or(video)[skip..].iter().map(|&x| x * sg));
+        }
         self.v.extend(video[skip..].iter().map(|&x| x * sg));
         self.dmg.extend_from_slice(&dmg[skip..]);
         self.env.extend_from_slice(&env[skip..]);
@@ -475,6 +493,9 @@ impl Tbc {
             self.v.last().copied().unwrap_or(0.0)
         };
         let at = self.end();
+        if let Some((_, data)) = &mut self.chroma {
+            data.extend(std::iter::repeat_n(fill, n));
+        }
         self.v.extend(std::iter::repeat_n(fill, n));
         self.dmg.extend(std::iter::repeat_n(damage::LOST, n));
         self.env.extend(std::iter::repeat_n(0.0, n));
@@ -492,6 +513,9 @@ impl Tbc {
         if lost as f64 > 2.0 * field || !self.ever_locked {
             let at = self.end() + lost;
             self.lost.push_back((self.end(), at));
+            if let Some((_, data)) = &mut self.chroma {
+                data.clear();
+            }
             self.v.clear();
             self.s.clear();
             self.dmg.clear();
@@ -1011,6 +1035,9 @@ impl Tbc {
         if keep_from > self.base + 65536 {
             let cut = (keep_from - self.base) as usize;
             let cut = cut.min(self.s.len());
+            if let Some((_, data)) = &mut self.chroma {
+                data.drain(..cut);
+            }
             self.v.drain(..cut);
             self.s.drain(..cut);
             self.dmg.drain(..cut);
@@ -1595,6 +1622,29 @@ impl Tbc {
             field_line: field_line as u16,
             frame_line,
             samples,
+            chroma_input: self.chroma.as_ref().map(|(interp, data)| {
+                debug_assert_eq!(data.len(), self.v.len());
+                let key = (field_seq, parity, std);
+                if self.chroma_key != Some(key) {
+                    if self.chroma_key != Some((field_seq.wrapping_sub(1), parity.other(), std)) {
+                        self.chroma_gate = Default::default();
+                    }
+                    self.chroma_key = Some(key);
+                }
+                let first = par.first_active_field_line(parity);
+                let picture = self.chroma_gate.update(cn_db).is_some()
+                    && !no_carrier
+                    && (first..first + par.active_lines_per_field as usize).contains(&(field_line as usize));
+                let range = if picture { 0..spl } else { par.burst_range() };
+                let mut row = vec![0.0; range.len()];
+                if !all_lost {
+                    interp.resample_chroma(data, tl, step, range.start, &mut row, blank32);
+                    for x in &mut row {
+                        *x = (*x - blank32) * gain;
+                    }
+                }
+                row
+            }),
             damage: dmg,
             quality,
             // Video sample j represents input time j - 0.5 (phase difference).

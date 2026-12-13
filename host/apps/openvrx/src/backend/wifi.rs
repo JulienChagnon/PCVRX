@@ -450,6 +450,9 @@ fn only_t3u(found: &[String]) -> bool {
 /// its divider sets the rate (240 MHz / 12 = 20 MS/s, / 6 = 40 MS/s).
 fn dsp_config(base: &RxDspConfig, fs: f64, invert: bool, t3u: bool) -> RxDspConfig {
     let mut cfg = openvrx_dsp::twopath::adapter_dsp_config(base, fs, invert);
+    if t3u && fs == 40e6 && std::env::var("OPENVRX_SPLIT_CHROMA").as_deref() == Ok("1") {
+        cfg.split_chroma = true;
+    }
     if t3u && fs == 40e6 && cfg.channel_filter == openvrx_dsp::ChannelFilterConfig::default() {
         cfg.channel_filter.min_cutoff_hz = 3.25e6;
         cfg.channel_filter.cn_lo_db = 7.0;

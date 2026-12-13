@@ -23,6 +23,35 @@ use serde::{Deserialize, Serialize};
 /// Receiver index (0-based).
 pub type RxId = u8;
 
+/// Causal colour admission estimates shared by the resampler and decoder.
+/// The decoder also checks phase confidence after measuring the burst.
+#[derive(Default)]
+pub struct ChromaGate {
+    history: std::collections::VecDeque<f32>,
+    sum: f64,
+    recent: f32,
+}
+
+impl ChromaGate {
+    pub fn update(&mut self, cn: f32) -> Option<(f32, f32)> {
+        if !cn.is_finite() {
+            return None;
+        }
+        if self.history.is_empty() {
+            self.recent = cn;
+        }
+        self.recent += (cn - self.recent) / 16.0;
+        if self.history.len() == 250 {
+            self.sum -= self.history.pop_front().unwrap() as f64;
+        }
+        self.history.push_back(cn);
+        self.sum += cn as f64;
+        let mean = (self.sum / self.history.len() as f64) as f32;
+        let bounds = (mean.min(self.recent), mean.max(self.recent));
+        (bounds.0 > 1.0 && bounds.1 < 14.0).then_some(bounds)
+    }
+}
+
 /// `rx` value of a line produced by the diversity combiner.
 pub const COMBINED: RxId = 0xff;
 
@@ -80,6 +109,8 @@ pub struct LineRecord {
     pub frame_line: u16,
     /// Composite video in IRE, `samples_per_line` long, sample 0 at 0H.
     pub samples: Vec<f32>,
+    /// Wide composite in IRE, either a full row or just burst_range().
+    pub chroma_input: Option<Vec<f32>>,
     /// Damage per grid sample, same length.
     pub damage: Vec<u8>,
     pub quality: LineQuality,
@@ -104,6 +135,10 @@ pub struct Field {
     pub lines: usize,
     /// Row-major IRE, lines x width.
     pub video: Vec<f32>,
+    /// Empty unless at least one line supplies a separate colour input.
+    pub chroma_input: Vec<f32>,
+    /// A burst alone can update the PLL but cannot supply picture colour.
+    pub burst_only: Vec<bool>,
     pub damage: Vec<u8>,
     pub quality: Vec<LineQuality>,
     /// Receiver that fed each line (COMBINED for blends).
@@ -125,6 +160,8 @@ impl Field {
             width,
             lines,
             video: vec![0.0; lines * width],
+            chroma_input: Vec::new(),
+            burst_only: Vec::new(),
             damage: vec![crate::quality::damage::LOST; lines * width],
             quality: vec![LineQuality::UNKNOWN; lines],
             source: vec![COMBINED; lines],
@@ -155,6 +192,22 @@ impl Field {
             return;
         }
         self.line_mut(k).copy_from_slice(&rec.samples);
+        let burst = self.standard.params().burst_range();
+        let wide = rec.chroma_input.as_deref().filter(|x| x.len() == self.width || x.len() == burst.len());
+        if wide.is_some() && self.chroma_input.is_empty() {
+            self.chroma_input.resize(self.video.len(), 0.0);
+            self.burst_only.resize(self.lines, true);
+        }
+        if !self.chroma_input.is_empty() {
+            let row = &mut self.chroma_input[k * self.width..(k + 1) * self.width];
+            let src = wide.unwrap_or(&rec.samples);
+            self.burst_only[k] = src.len() != self.width;
+            if self.burst_only[k] {
+                row[burst].copy_from_slice(src);
+            } else {
+                row.copy_from_slice(src);
+            }
+        }
         self.damage[k * self.width..(k + 1) * self.width].copy_from_slice(&rec.damage);
         self.quality[k] = rec.quality;
         self.source[k] = rec.rx;
@@ -318,6 +371,7 @@ mod tests {
             field_line: 5,
             frame_line: 269,
             samples: vec![50.0; 910],
+            chroma_input: None,
             damage: vec![0; 910],
             quality: LineQuality::UNKNOWN,
             src_position: 0.0,

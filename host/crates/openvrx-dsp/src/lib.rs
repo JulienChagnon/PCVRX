@@ -281,6 +281,7 @@ struct Back {
     fs: f64,
     deemph: Option<Biquad>,
     lpf: SymFir,
+    chroma: Option<(Delay<f32>, Vec<f32>)>,
     lpf_adapt: Option<LpfAdapt>,
     tbc: Tbc,
     env_delay: Delay<f32>,
@@ -306,6 +307,9 @@ impl Back {
             b.reset();
         }
         let dv = self.lpf.delay();
+        if let Some((delay, _)) = &mut self.chroma {
+            *delay = Delay::new(dv, 0.0);
+        }
         self.env_delay = Delay::new(total, 0.0);
         self.clip_delay = Delay::new(total, 0);
         self.mag_delay_v = Delay::new(dv, 0.0);
@@ -340,6 +344,10 @@ impl Back {
         }
         self.video.resize(n, 0.0);
         self.lpf.process(&mid.hz, &mut self.video);
+        // Align the unfiltered stream before the centred polyphase lowpass.
+        if let Some((delay, data)) = &mut self.chroma {
+            delay.run(&mid.hz, data);
+        }
         self.dmg_delay.run(&mid.dmg, &mut self.dmg);
         self.env_delay.run(&mid.env, &mut self.env_al);
         self.clip_delay.run(&mid.clip, &mut self.clip_al);
@@ -357,7 +365,8 @@ impl Back {
         let skip = (-v_first).max(0) as usize;
         if skip < n {
             let s = (v_first + skip as i64) as u64;
-            self.tbc.append(s, &self.video[skip..], &self.dmg[skip..], &self.env_al[skip..], &self.clip_al[skip..]);
+            let side = self.chroma.as_ref().map(|(_, data)| &data[skip..]);
+            self.tbc.append_pair(s, &self.video[skip..], &self.dmg[skip..], &self.env_al[skip..], &self.clip_al[skip..], side);
         }
         let t1 = Instant::now();
         self.tbc.run(LineCtx { rx: self.rx, host_ns: mid.host_ns }, out);
@@ -629,12 +638,17 @@ impl RxDsp {
             tbc.set_quant_step(step_i);
         }
         let d_video = lpf.delay();
+        let chroma = (cfg.split_chroma && fs == 40e6 && lpf_adapt.is_some()).then(|| {
+            tbc.enable_chroma(cfg.resampler.phases);
+            (Delay::new(d_video, 0.0), Vec::new())
+        });
         let back = Back {
             rx,
             fs,
             deemph,
             lpf,
             lpf_adapt,
+            chroma,
             tbc,
             env_delay: Delay::new(0, 0.0),
             clip_delay: Delay::new(0, 0),

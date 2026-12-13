@@ -11,6 +11,13 @@ Built programs land in `host\target\main\release\` (the app) and
 
 ## The receiver app
 
+For the T3U at 40 MS/s, set `OPENVRX_SPLIT_CHROMA=1` in the environment
+before launch to try separate colour recovery. It is experimental and off
+by default. Unset it to return to normal operation. For CLI replay, add
+`"split_chroma": true` to the `OPENVRX_DSP_JSON` object. This requires
+adaptive video filtering and a past-only deinterlacer. The line export
+continues to report the primary composite signal.
+
     & "D:\SOFTWARE DEV\OpenVRX\host\target\main\release\pcvrx.exe" --lanes 4x4top --clk 9 --mhz 5880
 
 Only the FX2 goes on the PC's USB (FX2-only, the default). The C5 runs on

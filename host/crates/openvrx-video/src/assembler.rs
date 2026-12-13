@@ -75,6 +75,8 @@ impl FieldAssembler {
         f.seq = seq;
         f.parity = parity;
         f.lines = lines;
+        f.chroma_input.clear();
+        f.burst_only.clear();
         f.video.clear();
         f.video.resize(n, 0.0);
         f.damage.clear();
@@ -207,6 +209,7 @@ mod tests {
             field_line: line,
             frame_line: p.frame_line(parity, line as usize),
             samples: vec![v; p.samples_per_line],
+            chroma_input: None,
             damage: vec![0; p.samples_per_line],
             quality: LineQuality::UNKNOWN,
             src_position: 0.0,
