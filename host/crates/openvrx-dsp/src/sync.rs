@@ -935,13 +935,20 @@ impl Tbc {
         p.burst_start_us + p.burst_cycles / p.fsc_hz * 1e6
     }
 
-    /// Noise variance of the blanking window from its flat parts only (the
-    /// burst would count as noise), absolute line start `t0`.
+    /// Noise variance of the blanking from its flat parts only (the burst
+    /// would count as noise), absolute line start `t0`. Both porches are
+    /// taken wide (~30 samples together): a 2-3 sample variance is dominated
+    /// by its own estimator noise, and the after window sat on the burst's
+    /// edge, so how much of the carrier leaked into it depended on the line
+    /// phase. That phase-dependent spread, not a missing burst, is what made
+    /// the colour test fire on clean lines.
     fn blank_flat_var(&self, t0: f64, p: &StandardParams) -> Option<f64> {
-        let (a, _) = self.blank_window(p);
-        let before = self.mean_range(t0 + a, t0 + self.us(p.burst_start_us - 0.05));
-        let end = Self::burst_end_us(p);
-        let after = self.mean_range(t0 + self.us(end + 0.05), t0 + self.us(end + 0.3));
+        let before =
+            self.mean_range(t0 + self.us(p.hsync_us + 0.05), t0 + self.us(p.burst_start_us - 0.05));
+        let after = self.mean_range(
+            t0 + self.us(Self::burst_end_us(p) + 0.086),
+            t0 + self.us(p.active_start_us - 0.05),
+        );
         match (before, after) {
             (Some(x), Some(y)) => Some((x.1 * x.2 as f64 + y.1 * y.2 as f64) / (x.2 + y.2) as f64),
             (Some(x), None) | (None, Some(x)) => Some(x.1),
@@ -1650,14 +1657,23 @@ impl Tbc {
         // severity). CLICK counts the demodulator's own click events; TORN a
         // sync jump or flywheel; LOST dropped samples or no carrier; FADE a
         // graded fade streak; COLOR a burst collapsed into the blanking noise.
-        let color_lost = {
-            let flat = self.blank_flat_var(t0, &par);
-            let burst = self.mean_range(t0 + self.us(par.burst_start_us), t0 + self.us(Self::burst_end_us(&par)));
-            match (burst, flat) {
-                (Some(b), Some(f)) => b.1 < f * BURST_LOST_RATIO,
-                _ => false,
-            }
-        };
+        // Only active-video H lines carry a burst, so only they get the test:
+        // on Eq/Broad/None lines the "burst" window holds blanking or picture,
+        // and comparing it with the flat noise measured nothing but estimator
+        // noise (it fired on most of them).
+        let color_lost = kind_lv == PulseKind::H
+            && !flags.contains(LineFlags::VBI)
+            && {
+                let flat = self.blank_flat_var(t0, &par);
+                let burst = self.mean_range(
+                    t0 + self.us(par.burst_start_us),
+                    t0 + self.us(Self::burst_end_us(&par)),
+                );
+                match (burst, flat) {
+                    (Some(b), Some(f)) => b.1 < f * BURST_LOST_RATIO,
+                    _ => false,
+                }
+            };
         let mut types = 0u8;
         if clicks > 0 {
             types |= dtype::CLICK;
@@ -1945,5 +1961,62 @@ mod hp_tests {
         assert_eq!(d[32], damage::CLICK);
         let d = graded(&s, 8.0, 24.0, damage::SEVERE);
         assert!(d.iter().all(|&g| g == damage::SEVERE));
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use crate::testsig::{Picture, SigGen, SigSpec};
+    use crate::{RxDsp, RxDspConfig};
+    use openvrx_core::{dtype, LineFlags, LineRecord};
+
+    /// Runs `spec` through the chain and collects the line records.
+    fn lines_for(spec: SigSpec, samples: usize) -> Vec<LineRecord> {
+        let mut gen = SigGen::new(spec.clone());
+        let mut dsp = RxDsp::new(
+            0,
+            RxDspConfig {
+                sample_format: spec.sample_format.clone(),
+                ..RxDspConfig::default()
+            },
+        );
+        let mut lines = Vec::new();
+        let mut done = 0;
+        while done < samples {
+            let n = 20_000.min(samples - done);
+            let c = gen.next(n);
+            dsp.push_bytes(&c.bytes, 0, &mut lines);
+            done += n;
+        }
+        lines
+    }
+
+    /// (lines that fired COLOR, active lines): active picture lines are the
+    /// ones without the VBI flag; only they carry a burst.
+    fn color_fires(lines: &[LineRecord]) -> (usize, usize) {
+        let active: Vec<&LineRecord> = lines
+            .iter()
+            .filter(|l| !l.quality.flags.contains(LineFlags::VBI))
+            .collect();
+        let fired = active.iter().filter(|l| l.quality.types & dtype::COLOR != 0).count();
+        (fired, active.len())
+    }
+
+    #[test]
+    fn color_bit_tracks_the_burst_only() {
+        let spec = SigSpec {
+            picture: Picture::Flat(50.0),
+            burst: true,
+            cn_db: Some(20.0),
+            ..SigSpec::default()
+        };
+        let (fired, n) = color_fires(&lines_for(spec.clone(), 300_000));
+        assert!(n > 50, "only {n} active lines");
+        assert_eq!(fired, 0, "{fired} of {n} clean lines fired COLOR");
+        // Burst removed: the burst window holds only blanking noise, the test
+        // fires, and only on the active lines (the gate).
+        let spec = SigSpec { burst: false, ..spec };
+        let (fired, n) = color_fires(&lines_for(spec, 300_000));
+        assert!(2 * fired > n, "only {fired} of {n} lines fired COLOR with the burst removed");
     }
 }
