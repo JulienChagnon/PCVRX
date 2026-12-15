@@ -391,6 +391,12 @@ pub struct SyncConfig {
     pub hp_click: f32,
     /// Master switch for the high-pass grading above.
     pub hp_enable: bool,
+    /// Optional notch at the 4.43 MHz PAL subcarrier (0.3091 cycles/px at the
+    /// decode rate) beside the delay-4 comb: when true, the high-pass grade
+    /// runs the line through a second-order notch at that frequency before the
+    /// box residual, so a source whose video carries the PAL chroma has both
+    /// tones nulled. Off by default: the comb nulls 0.25 cycles/sample only.
+    pub hp_notch_443: bool,
     /// FM-noise grading, per pixel: the residual of each sample against the
     /// mean of a short 3-sample centred window (the window slides at the line
     /// ends so it always holds three samples) is the local FM noise the
@@ -438,6 +444,7 @@ impl Default for SyncConfig {
             hp_ire: 32.0,
             hp_click: 64.0,
             hp_enable: true,
+            hp_notch_443: false,
             fm_ire: 32.0,
             fm_click: 64.0,
             fm_enable: true,

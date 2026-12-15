@@ -207,6 +207,8 @@ pub struct Tbc {
     // Stats.
     pub report: SyncReport,
     scratch: Vec<f32>,
+    /// State of the optional 4.43 MHz notch (`hp_notch_443`); carries across lines.
+    notch443: Notch443,
     /// Standard deviation of the last timing innovation (input samples).
     innov_sd: f64,
     /// Offset (input samples) of the next line's own measured edge from its
@@ -306,6 +308,60 @@ fn resample_damage(src: &[u8], t0: f64, step: f64, out: &mut [u8]) {
 /// counts as colour lost (a locked burst sits far above the noise).
 const BURST_LOST_RATIO: f64 = 3.0;
 
+/// Cycles/px of the 4.43 MHz PAL subcarrier at the decode rate, and the pole
+/// radius of the notch below (0.9: a ~0.1 rad wide notch, a ~10-sample ring).
+const NOTCH443_CYCLES: f32 = 0.3091;
+const NOTCH443_POLE: f32 = 0.9;
+
+/// Second-order notch at the PAL subcarrier, for the damage grade only: the
+/// delay-4 comb nulls 0.25 cycles/sample exactly; a source whose video carries
+/// the PAL chroma adds 0.3091 beside it, which the comb passes. The numerator
+/// zeros sit on the unit circle at +-w0, so a tone at w0 is nulled exactly in
+/// steady state (any phase, any amplitude); the pole radius sets the width.
+/// The state carries across lines (the subcarrier is continuous in the source),
+/// so only the cold start rings.
+struct Notch443 {
+    /// -2 cos(w0): the x[k - 1] tap.
+    b1: f32,
+    /// -2 r cos(w0): the y[k - 1] feedback.
+    a1: f32,
+    /// r^2: the y[k - 2] feedback.
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Notch443 {
+    fn new() -> Self {
+        let w = 2.0 * std::f32::consts::PI * NOTCH443_CYCLES;
+        let c = w.cos();
+        Notch443 {
+            b1: -2.0 * c,
+            a1: -2.0 * NOTCH443_POLE * c,
+            a2: NOTCH443_POLE * NOTCH443_POLE,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    /// `y[k] = x[k] + b1 x[k-1] + x[k-2] - a1 y[k-1] - a2 y[k-2]`; the state
+    /// carries across calls, so the ring is a cold-start effect only.
+    fn apply(&mut self, x: &[f32], out: &mut [f32]) {
+        for (o, &s) in out.iter_mut().zip(x) {
+            let y = s + self.b1 * self.x1 + self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = s;
+            self.y2 = self.y1;
+            self.y1 = y;
+            *o = y;
+        }
+    }
+}
+
 /// Grades each sample whose luma deviates from the mean of its 4-sample
 /// horizontal box (the window slides at the line ends so it always holds four
 /// samples), after a delay-4 comb removes the colour subcarrier: at 4x fsc
@@ -317,9 +373,28 @@ const BURST_LOST_RATIO: f64 = 3.0;
 /// `click_thr` (when > 0) to at least `damage::CLICK` (grade = max of the old
 /// and the new). The box mean is the line's local average: an impulse, a dot or
 /// a torn-row edge stands out from it, flat picture, smooth fades and saturated
-/// colour do not.
-fn grade_hp(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
+/// colour do not. With `notch` (the optional 4.43 MHz notch, `hp_notch_443`),
+/// the samples are filtered before the box residual, so the PAL subcarrier is
+/// nulled beside the 3.58 MHz one the comb removes.
+fn grade_hp(
+    dmg: &mut [u8],
+    samples: &[f32],
+    thr: f32,
+    click_thr: f32,
+    notch: Option<&mut Notch443>,
+) {
     let n = samples.len();
+    // The notch runs first (the state carries across lines); the box residual
+    // and the comb then see the notched line. Off: the input is untouched and
+    // the grade is unchanged.
+    let mut notched: Vec<f32>;
+    let src: &[f32] = if let Some(nz) = notch {
+        notched = vec![0.0f32; n];
+        nz.apply(samples, &mut notched);
+        &notched
+    } else {
+        samples
+    };
     let t2 = thr * thr;
     let c2 = click_thr * click_thr;
     let mut d = vec![0.0f32; n];
@@ -329,8 +404,8 @@ fn grade_hp(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
         // (the DC) at every sample and the comb nulls it line-wide.
         let a = k.saturating_sub(2).min(n.saturating_sub(4));
         let b = (a + 4).min(n);
-        let m = samples[a..b].iter().sum::<f32>() / (b - a) as f32;
-        d[k] = samples[k] - m;
+        let m = src[a..b].iter().sum::<f32>() / (b - a) as f32;
+        d[k] = src[k] - m;
     }
     for k in 0..n {
         // The comb reference d[k - 4] has no sample before the line starts:
@@ -454,6 +529,7 @@ impl Tbc {
             lost: VecDeque::new(),
             report: SyncReport::default(),
             scratch: Vec::new(),
+            notch443: Notch443::new(),
             innov_sd: 1.0,
             cut_off: 0.0,
             has_mag: true,
@@ -1643,7 +1719,12 @@ impl Tbc {
             }
             resample_damage(&self.dmg, tl, step, &mut dmg);
             if self.cfg.hp_enable && self.cfg.hp_ire > 0.0 {
-                grade_hp(&mut dmg, &samples, self.cfg.hp_ire, self.cfg.hp_click);
+                let notch = if self.cfg.hp_notch_443 {
+                    Some(&mut self.notch443)
+                } else {
+                    None
+                };
+                grade_hp(&mut dmg, &samples, self.cfg.hp_ire, self.cfg.hp_click, notch);
             }
             if self.cfg.fm_enable && self.cfg.fm_ire > 0.0 {
                 grade_fm(&mut dmg, &samples, self.cfg.fm_ire, self.cfg.fm_click);
@@ -1942,12 +2023,13 @@ mod fade_tests {
 
 #[cfg(test)]
 mod hp_tests {
-    use super::grade_hp;
+    use super::{grade_hp, Notch443};
+    use crate::config::SyncConfig;
     use openvrx_core::damage;
 
     fn graded(samples: &[f32], thr: f32, click_thr: f32, prefill: u8) -> Vec<u8> {
         let mut dmg = vec![prefill; samples.len()];
-        grade_hp(&mut dmg, samples, thr, click_thr);
+        grade_hp(&mut dmg, samples, thr, click_thr, None);
         dmg
     }
 
@@ -2040,6 +2122,35 @@ mod hp_tests {
             .collect();
         let d = graded(&s, 32.0, 64.0, 0);
         assert!(d.iter().all(|&g| g == 0), "phase-shifted subcarrier leaked");
+    }
+
+    #[test]
+    fn hp_notch443_nulls_the_pal_subcarrier() {
+        // The 4.43 MHz PAL subcarrier is 0.3091 cycles/px at the decode rate;
+        // the delay-4 comb nulls 0.25 only, so a line carrying the tone flags
+        // without the notch (the comb passes it at ~1.35x its amplitude) and
+        // grades clean with it on. In production the notch state carries across
+        // lines, so the ring a cold state shows is confined to the line start.
+        assert!(!SyncConfig::default().hp_notch_443, "the notch defaults off");
+        let w = 2.0 * std::f32::consts::PI * 0.3091;
+        let s: Vec<f32> = (0..512)
+            .map(|k| 50.0 + 100.0 * (w * k as f32).sin())
+            .collect();
+        let off = graded(&s, 32.0, 64.0, 0);
+        assert!(off.iter().any(|&g| g != 0), "the 4.43 tone should flag without the notch");
+        let mut nz = Notch443::new();
+        let mut dmg = vec![0u8; s.len()];
+        grade_hp(&mut dmg, &s, 32.0, 64.0, Some(&mut nz));
+        assert!(dmg[32..].iter().all(|&g| g == 0), "the notch leaked");
+        // A phase-shifted tone too: the zeros are a conjugate pair on the unit
+        // circle, so any phase nulls.
+        let s: Vec<f32> = (0..512)
+            .map(|k| 50.0 + 100.0 * (w * (k as f32 + 0.37)).sin())
+            .collect();
+        let mut nz = Notch443::new();
+        let mut dmg = vec![0u8; s.len()];
+        grade_hp(&mut dmg, &s, 32.0, 64.0, Some(&mut nz));
+        assert!(dmg[32..].iter().all(|&g| g == 0), "phase-shifted tone leaked");
     }
 
     #[test]
