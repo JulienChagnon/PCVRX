@@ -353,6 +353,34 @@ fn grade_hp(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
     }
 }
 
+/// FM-noise grade, per pixel: the residual of each sample against the mean of
+/// a short 3-sample centred window (the window slides at the line ends so it
+/// always holds three samples) is the local FM noise the discriminator leaves
+/// on a flat picture. More than `thr` (sample units) grades to at least
+/// `damage::NOISY`, more than `click_thr` (when > 0) to at least
+/// `damage::CLICK` (grade = max of the old and the new). Unlike the high-pass
+/// grade it keeps no comb, so a saturated subcarrier passes: the threshold is
+/// what separates noise from picture.
+fn grade_fm(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
+    let n = samples.len();
+    let t2 = thr * thr;
+    let c2 = click_thr * click_thr;
+    for k in 0..n {
+        // The window always holds three samples: it slides at the line ends
+        // instead of clamping.
+        let a = k.saturating_sub(1).min(n.saturating_sub(3));
+        let b = (a + 3).min(n);
+        let s = samples[a..b].iter().sum::<f32>() / (b - a) as f32;
+        let r = samples[k] - s;
+        let r2 = r * r;
+        if click_thr > 0.0 && r2 > c2 {
+            dmg[k] = dmg[k].max(damage::CLICK);
+        } else if r2 > t2 {
+            dmg[k] = dmg[k].max(damage::NOISY);
+        }
+    }
+}
+
 impl Tbc {
     pub fn new(
         cfg: &SyncConfig,
@@ -1617,6 +1645,9 @@ impl Tbc {
             if self.cfg.hp_enable && self.cfg.hp_ire > 0.0 {
                 grade_hp(&mut dmg, &samples, self.cfg.hp_ire, self.cfg.hp_click);
             }
+            if self.cfg.fm_enable && self.cfg.fm_ire > 0.0 {
+                grade_fm(&mut dmg, &samples, self.cfg.fm_ire, self.cfg.fm_click);
+            }
         }
 
         // Envelope and clip statistics over the line.
@@ -2040,6 +2071,76 @@ mod hp_tests {
         let d = graded(&s, 32.0, 64.0, 0);
         assert!(d.iter().all(|&g| g <= damage::NOISY));
         assert!(d.iter().any(|&g| g == damage::NOISY));
+    }
+}
+
+#[cfg(test)]
+mod fm_tests {
+    use super::grade_fm;
+    use openvrx_core::damage;
+
+    fn graded(samples: &[f32], thr: f32, click_thr: f32, prefill: u8) -> Vec<u8> {
+        let mut dmg = vec![prefill; samples.len()];
+        grade_fm(&mut dmg, samples, thr, click_thr);
+        dmg
+    }
+
+    #[test]
+    fn fm_leaves_a_flat_line_and_a_smooth_ramp_alone() {
+        let flat = vec![50.0f32; 64];
+        assert!(graded(&flat, 8.0, 0.0, 0).iter().all(|&g| g == 0));
+        // A linear ramp: the 3-sample mean of a ramp is the ramp itself, so
+        // the residual is 0 everywhere, the windows sliding at the line ends
+        // included.
+        let ramp: Vec<f32> = (0..64).map(|k| k as f32).collect();
+        assert!(graded(&ramp, 8.0, 0.0, 0).iter().all(|&g| g == 0));
+    }
+
+    #[test]
+    fn fm_marks_an_impulse_and_the_tiers_split() {
+        // An impulse of 45 on a flat 50 line: the peak sees r = 30 (the
+        // window mean absorbs a third of it) and the two neighbours whose
+        // window straddles the impulse see r = -15, so the mark spreads over
+        // 31..33 with thr 8.
+        let mut s = vec![50.0f32; 64];
+        s[32] = 95.0;
+        let d = graded(&s, 8.0, 0.0, 0);
+        assert_eq!(d[32], damage::NOISY);
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || (31..34).contains(&k)));
+        // thr 8, click 24: the peak (r = 30) grades CLICK, the neighbours
+        // (r = 15) NOISY; the tier never lowers a higher prefill.
+        let d = graded(&s, 8.0, 24.0, 0);
+        assert_eq!(d[32], damage::CLICK);
+        assert_eq!(d[31], damage::NOISY);
+        assert_eq!(d[33], damage::NOISY);
+        let d = graded(&s, 8.0, 24.0, damage::SEVERE);
+        assert!(d.iter().all(|&g| g == damage::SEVERE));
+    }
+
+    #[test]
+    fn fm_grading_takes_the_max_at_the_line_ends() {
+        let mut s = vec![50.0f32; 64];
+        s[0] = 500.0; // impulse at the very first sample: the window slides to x[0..3)
+        s[63] = -500.0;
+        let d = graded(&s, 8.0, 0.0, 0);
+        assert_eq!(d[0], damage::NOISY);
+        assert_eq!(d[63], damage::NOISY);
+        let d = graded(&s, 8.0, 0.0, damage::NOISY);
+        assert!(d.iter().all(|&g| g == damage::NOISY));
+    }
+
+    #[test]
+    fn fm_keeps_no_comb_so_the_subcarrier_passes() {
+        // Unlike grade_hp, grade_fm keeps no delay-4 comb: a pure subcarrier
+        // at 4x fsc sampling (period 4 samples) passes at 2/3 of its
+        // amplitude (thr 32, click 64, amplitude 200: the peaks see r =
+        // 133): the threshold is what separates noise from picture, not the
+        // comb. This is the documented difference from the high-pass grade.
+        let s: Vec<f32> = (0..64)
+            .map(|k| 50.0 + 200.0 * (2.0 * std::f32::consts::PI * k as f32 / 4.0).sin())
+            .collect();
+        let d = graded(&s, 32.0, 64.0, 0);
+        assert!(d.iter().any(|&g| g != 0), "the subcarrier should pass grade_fm");
     }
 }
 

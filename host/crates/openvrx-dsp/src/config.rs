@@ -391,6 +391,21 @@ pub struct SyncConfig {
     pub hp_click: f32,
     /// Master switch for the high-pass grading above.
     pub hp_enable: bool,
+    /// FM-noise grading, per pixel: the residual of each sample against the
+    /// mean of a short 3-sample centred window (the window slides at the line
+    /// ends so it always holds three samples) is the local FM noise the
+    /// discriminator leaves on a flat picture; a residual above `fm_ire`
+    /// (sample units) grades at least `damage::NOISY` (grade = max of the old
+    /// and the new). Unlike the high-pass grade it keeps no comb, so a
+    /// saturated subcarrier passes: `fm_ire` is what separates noise from
+    /// picture. 0 disables.
+    pub fm_ire: f32,
+    /// FM-noise grading, second tier: a residual above `fm_click` (sample
+    /// units) grades at least `damage::CLICK` instead of NOISY (grade = max
+    /// of the old and the new). 0 keeps the single NOISY tier.
+    pub fm_click: f32,
+    /// Master switch for the FM-noise grading above.
+    pub fm_enable: bool,
     /// Lines in a row with no sync pulse of any kind while the carrier is
     /// strong (envelope C/N at least `blind_cn_db`) before the slicer levels
     /// count as lost and the tracker searches again (0 disables). Every
@@ -423,6 +438,9 @@ impl Default for SyncConfig {
             hp_ire: 32.0,
             hp_click: 64.0,
             hp_enable: true,
+            fm_ire: 32.0,
+            fm_click: 64.0,
+            fm_enable: true,
             blind_lines: 8,
             blind_cn_db: 14.0,
         }
