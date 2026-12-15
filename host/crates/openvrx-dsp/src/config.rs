@@ -373,16 +373,18 @@ pub struct SyncConfig {
     pub fade_db: f32,
     /// Master switch for the fade grading above.
     pub fade_enable: bool,
-    /// High-pass grading, per pixel: a sample whose luma sits more than
-    /// `hp_ire` (sample units) from the mean of its 5-tap horizontal box
-    /// (the window clamps at the line ends) is graded at least
+    /// High-pass grading, per pixel: a sample whose luma deviates from the
+    /// mean of its 4-sample horizontal box (the window slides at the line
+    /// ends so it always holds four samples) by more than `hp_ire` (sample
+    /// units), after a delay-4 comb nulls the colour subcarrier (0.25
+    /// cycles/sample at 4x fsc sampling), is graded at least
     /// `damage::NOISY` (grade = max of the old and the new). Catches
     /// impulse damage (clicks, dots, torn-row edges) that the per-segment
-    /// envelope C/N reads as clean because the carrier is still there.
-    /// 0 disables.
+    /// envelope C/N reads as clean because the carrier is still there,
+    /// and no longer catches saturated colour. 0 disables.
     pub hp_ire: f32,
-    /// High-pass grading, second tier: a sample whose deviation from the box
-    /// mean exceeds `hp_click` (sample units) is graded at least
+    /// High-pass grading, second tier: a sample whose comb-filtered deviation
+    /// exceeds `hp_click` (sample units) is graded at least
     /// `damage::CLICK` instead of NOISY (grade = max of the old and the
     /// new). 0 keeps the single NOISY tier. The combiner's diversity repair
     /// triggers at CLICK, so impulses graded only NOISY are never repaired.

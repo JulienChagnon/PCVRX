@@ -306,25 +306,48 @@ fn resample_damage(src: &[u8], t0: f64, step: f64, out: &mut [u8]) {
 /// counts as colour lost (a locked burst sits far above the noise).
 const BURST_LOST_RATIO: f64 = 3.0;
 
-/// Grades each sample whose luma differs from the mean of its 5-tap horizontal
-/// box (the window clamps at the line ends): more than `thr` (sample units)
-/// grades to at least `damage::NOISY`, more than `click_thr` (when > 0) to at
-/// least `damage::CLICK` (grade = max of the old and the new). The box mean
-/// is the line's local average: an impulse, a dot or a torn-row edge stands
-/// out from it, flat picture and smooth fades do not.
+/// Grades each sample whose luma deviates from the mean of its 4-sample
+/// horizontal box (the window slides at the line ends so it always holds four
+/// samples), after a delay-4 comb removes the colour subcarrier: at 4x fsc
+/// sampling the subcarrier is exactly 0.25 cycles/sample, so `d[k] - d[k - 4]`
+/// nulls it (and DC and Nyquist) exactly, at any phase, while an isolated
+/// impulse passes at full amplitude (marked at k and at its mirror k + 4) and a
+/// hard edge passes with its peak raised 1.25x over the 5-tap box. More than
+/// `thr` (sample units) grades to at least `damage::NOISY`, more than
+/// `click_thr` (when > 0) to at least `damage::CLICK` (grade = max of the old
+/// and the new). The box mean is the line's local average: an impulse, a dot or
+/// a torn-row edge stands out from it, flat picture, smooth fades and saturated
+/// colour do not.
 fn grade_hp(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
     let n = samples.len();
     let t2 = thr * thr;
     let c2 = click_thr * click_thr;
+    let mut d = vec![0.0f32; n];
     for k in 0..n {
-        let a = k.saturating_sub(2);
-        let b = (k + 3).min(n);
+        // The window always holds four samples: it slides at the line ends
+        // instead of clamping, so a period-4 subcarrier has the same box mean
+        // (the DC) at every sample and the comb nulls it line-wide.
+        let a = k.saturating_sub(2).min(n.saturating_sub(4));
+        let b = (a + 4).min(n);
         let m = samples[a..b].iter().sum::<f32>() / (b - a) as f32;
-        let d = samples[k] - m;
-        let d2 = d * d;
-        if click_thr > 0.0 && d2 > c2 {
+        d[k] = samples[k] - m;
+    }
+    for k in 0..n {
+        // The comb reference d[k - 4] has no sample before the line starts:
+        // mirror it from the other end of the line, or drop it on lines too
+        // short to hold the delay.
+        let prev = if k >= 4 {
+            d[k - 4]
+        } else if k + 4 < n {
+            d[k + 4]
+        } else {
+            0.0
+        };
+        let r = d[k] - prev;
+        let r2 = r * r;
+        if click_thr > 0.0 && r2 > c2 {
             dmg[k] = dmg[k].max(damage::CLICK);
-        } else if d2 > t2 {
+        } else if r2 > t2 {
             dmg[k] = dmg[k].max(damage::NOISY);
         }
     }
@@ -1901,9 +1924,10 @@ mod hp_tests {
     fn hp_leaves_a_flat_line_and_a_smooth_ramp_alone() {
         let flat = vec![50.0f32; 64];
         assert!(graded(&flat, 8.0, 0.0, 0).iter().all(|&g| g == 0));
-        // A linear ramp: the 5-tap box mean of a ramp is its centre value, so
-        // the interior has d = 0; the clamped windows at the ends give d = -1
-        // at worst, below any sensible threshold.
+        // A linear ramp: the 4-sample box mean of a ramp is k - 0.5, so the
+        // interior has d = 0.5 and the comb's d[k] - d[k - 4] cancels it;
+        // the windows sliding at the line ends give r = ±2 at worst, below
+        // any sensible threshold.
         let ramp: Vec<f32> = (0..64).map(|k| k as f32).collect();
         assert!(graded(&ramp, 8.0, 0.0, 0).iter().all(|&g| g == 0));
     }
@@ -1911,28 +1935,29 @@ mod hp_tests {
     #[test]
     fn hp_marks_an_impulse_and_the_test_is_strict() {
         // An impulse of 40 on a flat 50 line: the impulse itself sees
-        // d = 40 - 8 = 32 (the box mean absorbs a fifth of it) and fires;
-        // its four neighbours see d = -8, exactly at thr = 8, and the strict
-        // > leaves them alone.
+        // d = 40 - 10 = 30 (the box mean absorbs a quarter of it) and the
+        // comb marks it at 32 and at its mirror 36; the four neighbours
+        // whose box window straddles the impulse see d = -10 and fire too,
+        // so the mark spreads over 31..39.
         let mut s = vec![50.0f32; 64];
         s[32] = 90.0;
         let d = graded(&s, 8.0, 0.0, 0);
         assert_eq!(d[32], damage::NOISY);
-        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || k == 32));
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || (31..39).contains(&k)));
         // A larger impulse (45) lifts the neighbours over the threshold too.
         let mut s = vec![50.0f32; 64];
         s[32] = 95.0;
         let d = graded(&s, 8.0, 0.0, 0);
-        for k in 30..35 {
+        for k in 31..39 {
             assert_eq!(d[k], damage::NOISY, "sample {k}");
         }
-        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || (30..35).contains(&k)));
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || (31..39).contains(&k)));
     }
 
     #[test]
-    fn hp_grading_takes_the_max_and_clamps_at_the_line_ends() {
+    fn hp_grading_takes_the_max_at_the_line_ends() {
         let mut s = vec![50.0f32; 64];
-        s[0] = 500.0; // impulse at the very first sample: window clamps to 3 taps
+        s[0] = 500.0; // impulse at the very first sample: the window slides to x[0..4)
         s[63] = -500.0;
         let d = graded(&s, 8.0, 0.0, 0);
         assert_eq!(d[0], damage::NOISY);
@@ -1947,20 +1972,74 @@ mod hp_tests {
 
     #[test]
     fn hp_click_tier_splits_strong_deviations() {
-        // thr 8, click 24. An impulse of 25 (d = 20 at the peak) grades only
-        // the peak NOISY; an impulse of 40 (d = 32) grades it CLICK. The
-        // tier never lowers a higher prefill.
+        // thr 8, click 24. An impulse of 25 (d = 13.75 at the peak) grades
+        // the peak and its mirror NOISY; an impulse of 40 (d = 30) grades
+        // them CLICK. The tier never lowers a higher prefill.
         let mut s = vec![50.0f32; 64];
         s[32] = 75.0;
         let d = graded(&s, 8.0, 24.0, 0);
         assert_eq!(d[32], damage::NOISY);
-        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || k == 32));
+        assert_eq!(d[36], damage::NOISY);
+        assert!(d.iter().enumerate().all(|(k, &g)| g == 0 || k == 32 || k == 36));
         let mut s = vec![50.0f32; 64];
         s[32] = 90.0;
         let d = graded(&s, 8.0, 24.0, 0);
         assert_eq!(d[32], damage::CLICK);
+        assert_eq!(d[36], damage::CLICK);
         let d = graded(&s, 8.0, 24.0, damage::SEVERE);
         assert!(d.iter().all(|&g| g == damage::SEVERE));
+    }
+
+    #[test]
+    fn hp_nulls_the_fsc_subcarrier() {
+        // A pure subcarrier at 4x fsc sampling is exactly 0.25 cycles/sample
+        // (period 4 samples): the delay-4 comb nulls it at any phase, so the
+        // line grades clean everywhere even though the deviation from the box
+        // mean alone would carry the full amplitude (200 > click 64). The box
+        // window slides at the line ends instead of clamping, so the null
+        // holds across the whole line, porch included.
+        let s: Vec<f32> = (0..64)
+            .map(|k| 50.0 + 200.0 * (2.0 * std::f32::consts::PI * k as f32 / 4.0).sin())
+            .collect();
+        let d = graded(&s, 32.0, 64.0, 0);
+        assert!(d.iter().all(|&g| g == 0), "subcarrier leaked into the grade");
+        // A phase-shifted subcarrier (a different colour phase) too.
+        let s: Vec<f32> = (0..64)
+            .map(|k| 50.0 + 200.0 * (2.0 * std::f32::consts::PI * (k as f32 + 1.0) / 4.0).sin())
+            .collect();
+        let d = graded(&s, 32.0, 64.0, 0);
+        assert!(d.iter().all(|&g| g == 0), "phase-shifted subcarrier leaked");
+    }
+
+    #[test]
+    fn hp_isolated_impulse_still_reaches_click() {
+        // An isolated impulse of the same amplitude as the subcarrier test:
+        // the comb passes it through at full size (the impulse sits in
+        // exactly one of the two box windows), marked CLICK at k and at its
+        // mirror k + 4, with NOISY on the neighbours whose window straddles
+        // it.
+        let mut s = vec![50.0f32; 64];
+        s[32] = 250.0;
+        let d = graded(&s, 32.0, 64.0, 0);
+        assert_eq!(d[32], damage::CLICK);
+        assert_eq!(d[36], damage::CLICK);
+        for k in 0..64 {
+            assert_eq!(d[k] != 0, (31..39).contains(&k), "sample {k}");
+        }
+    }
+
+    #[test]
+    fn hp_step_edge_stays_at_noisy() {
+        // An OSD-like hard step (flat 50 -> 150): the comb raises the peak
+        // deviation to 0.5A, but under thr 32 / click 64 an edge of
+        // amplitude 100 grades NOISY, never CLICK.
+        let mut s = vec![50.0f32; 64];
+        for x in s.iter_mut().skip(32) {
+            *x += 100.0;
+        }
+        let d = graded(&s, 32.0, 64.0, 0);
+        assert!(d.iter().all(|&g| g <= damage::NOISY));
+        assert!(d.iter().any(|&g| g == damage::NOISY));
     }
 }
 
