@@ -150,6 +150,23 @@ fn read_start(rec: &Recording, max_bytes: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Saves `img` as a PNG atomically: into a temp file named after the process
+/// id in the same folder, then renamed over `path`. A reader that opens the
+/// file mid-write sees either the old or the new content, never a half-written
+/// PNG, and two writers do not share one temp file (a fixed `NAME.png.tmp`
+/// would be written by both and interleave). `save` cannot infer the format
+/// from a `.tmp` extension, so `save_with_format` names it explicitly.
+fn save_png_atomic<P>(img: &image::ImageBuffer<P, Vec<u8>>, path: &Path) -> Result<(), String>
+where
+    P: image::PixelWithColorType + image::Pixel<Subpixel = u8>,
+{
+    let tmp = path.with_extension(format!("png.{}.tmp", std::process::id()));
+    img.save_with_format(&tmp, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn words(data: &[u8], word_bytes: usize) -> impl Iterator<Item = u32> + '_ {
     data.chunks_exact(word_bytes).map(move |c| match word_bytes {
         1 => c[0] as u32,
@@ -242,7 +259,7 @@ fn inspect(path: &str, out: &Path) -> Result<(), String> {
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let p = out.join(format!("{}-fmstrip.png", rec.name()));
-    img.save(&p).map_err(|e| e.to_string())?;
+    save_png_atomic(&img, &p)?;
     let mean_f = f.iter().sum::<f64>() / f.len().max(1) as f64;
     println!(
         "mean instantaneous frequency {:.0} kHz; FM strip {width} x {rows} (dark = low frequency) -> {}",
@@ -357,7 +374,7 @@ fn decode(
         let img = image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.to_rgba8()).ok_or("frame size")?;
         let name = format!("{}-frame{saved:02}.png", rec.name());
         let path = out.join(&name);
-        img.save(&path).map_err(|e| e.to_string())?;
+        save_png_atomic(&img, &path)?;
         println!("saved {} (field {} parity {:?})", path.display(), f.meta.field_seq, f.meta.parity);
         saved += 1;
         Ok(saved < frames)
@@ -468,7 +485,7 @@ fn decode_live(
                 let img =
                     image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.to_rgba8()).ok_or("frame size")?;
                 let path = out.join(format!("{}-live{saved:04}.png", rec.name()));
-                img.save(&path).map_err(|e| e.to_string())?;
+                save_png_atomic(&img, &path)?;
                 if log_positions {
                     println!("frame {saved} {src_position:.1}");
                 }
@@ -1247,6 +1264,25 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_png_atomic_writes_final_file_and_leaves_no_temp() {
+        use image::GenericImageView;
+        let dir = std::env::temp_dir().join(format!("openvrx-cli-savepng-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.png");
+        let img = image::RgbaImage::from_fn(2, 2, |_, _| image::Rgba([1, 2, 3, 255]));
+        super::save_png_atomic(&img, &path).unwrap();
+        let loaded = image::open(&path).unwrap();
+        assert_eq!(loaded.dimensions(), (2, 2));
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("out.png")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn burst_projection_rejects_dc_and_recovers_phase() {
