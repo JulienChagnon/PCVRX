@@ -138,7 +138,8 @@ template <typename Done>
 static const char *set_and_confirm(char cmd, uint16_t value, TrampState *st, Done done)
 {
   *st = TrampState();
-  if (!query_status(st)) return "no answer from the VTX";
+  // The first query can miss too: try twice, like the reads after a set.
+  if (!query_status(st) && !query_status(st)) return "no answer from the VTX";
   if (cmd != 'I' && st->race_lock) return "race lock is on (the VTX ignores channel and power)";
   for (int i = 0; i < SET_TRIES; i++) {
     if (done(*st)) return nullptr;
