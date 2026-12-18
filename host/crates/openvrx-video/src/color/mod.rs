@@ -35,7 +35,10 @@ pub mod transform;
 
 use crate::util::{RowsMut, box5_into, design_bandpass, design_lowpass, dilate_u8, scratch, scratch_any, smoothstep};
 use burst::{measure_burst, BurstMeasure, BurstTracker, LineColor, TrackerConfig};
-use openvrx_core::quality::damage;
+use openvrx_core::quality::{damage, dtype};
+
+/// Colour-killer level below which a line counts as colour lost (COLOR type bit).
+const COLOR_SHOWN: f32 = 0.5;
 use openvrx_core::standard::StandardParams;
 use openvrx_core::{Field, FieldParity, LineFlags, VideoStandard, YuvField};
 use rayon::prelude::*;
@@ -619,7 +622,14 @@ impl ColorDecoder {
                     .for_each(job);
             }
             for j in b0..b_new {
-                out.quality[j] = field.quality[first + j];
+                // COLOR type bit from what the killer did to this line (level under
+                // COLOR_SHOWN = colour faded out), replacing the DSP's burst-window test.
+                let mut q = field.quality[first + j];
+                q.types &= !dtype::COLOR;
+                if !k.mono && work.lc[first + j].level < COLOR_SHOWN {
+                    q.types |= dtype::COLOR;
+                }
+                out.quality[j] = q;
                 out.source[j] = field.source[first + j];
             }
             if out.first_ns == 0 {

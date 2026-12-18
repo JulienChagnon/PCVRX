@@ -86,6 +86,8 @@ pub struct LineColor {
     pub narrow: bool,
     /// Luma/chroma separation level (0 = monochrome, full-band luma).
     pub sep: f32,
+    /// Colour-killer level alone (0 = colour off, 1 = full), without ACC.
+    pub level: f32,
 }
 
 /// Tracker tuning.
@@ -97,7 +99,7 @@ pub struct TrackerConfig {
     pub line_jitter_deg: f64,
 }
 
-/// Cumulative replay experiments. Keep the shipped decoder as the control.
+/// Adaptive is the default. Set OPENVRX_COLOR_TRIAL=0 for the original decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trial {
     Control,
@@ -109,10 +111,10 @@ enum Trial {
 impl Trial {
     fn selected() -> Self {
         match std::env::var("OPENVRX_COLOR_TRIAL").as_deref() {
+            Ok("0") => Self::Control,
             Ok("1") => Self::Predict,
             Ok("2") => Self::Hysteresis,
-            Ok("3") => Self::Adaptive,
-            _ => Self::Control,
+            _ => Self::Adaptive,
         }
     }
 
@@ -376,6 +378,7 @@ impl BurstTracker {
             gain: (self.acc_gain * self.color_level) as f32,
             narrow: self.trial == Trial::Adaptive && self.color_level < 0.9,
             sep: self.sep_level as f32,
+            level: self.color_level as f32,
         }
     }
 

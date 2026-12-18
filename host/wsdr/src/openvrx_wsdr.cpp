@@ -11,6 +11,13 @@
 //   stdout  binary frames (below): sample banks and status
 //   stderr  human-readable log lines
 //
+// An RTL8812BU is switched to USB 3 for the stream (20 and 40 MS/s need it)
+// and parked back at USB 2 on exit (quit, end of stdin, SIGINT, SIGTERM;
+// --keep-usb3 skips it). An idle SuperSpeed link radiates broadband noise
+// around 2.4 GHz that can swamp a 2.4 GHz mouse or keyboard receiver nearby.
+// A SIGKILL or crash leaves the adapter at USB 3: `openvrx-wsdr --park`
+// parks every idle RTL8812BU found at USB 3.
+//
 // Frame: a 64-byte little-endian header, then `payload` bytes.
 //    0 u32 magic   0x5357564f ("OVWS")
 //    4 u16 version 1
@@ -68,6 +75,9 @@ constexpr size_t kQueueBanks = 256;
 
 int g_out = -1; // the real stdout (fd 1 is pointed at stderr)
 std::atomic<bool> g_quit{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "g_quit is set from a signal handler");
+
+void on_signal(int) { g_quit = true; }
 
 void log(const std::string &s) {
   std::fprintf(stderr, "openvrx-wsdr: %s\n", s.c_str());
@@ -239,8 +249,10 @@ struct Options {
   int rate_msps = 20;
   double gain_db = -1; // < 0: chip AGC
   bool usb3 = true;
+  bool keep_usb3 = false; // leave the adapter at USB 3 on exit (back-to-back starts)
   int depth = 0;
   bool list = false;
+  bool park = false;
 };
 
 int rate_sel_of(int msps) {
@@ -255,8 +267,9 @@ int rate_sel_of(int msps) {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: openvrx-wsdr [--mhz F] [--rate 20|40] [--gain auto|DB] [--no-usb3] [--depth N]\n"
+               "usage: openvrx-wsdr [--mhz F] [--rate 20|40] [--gain auto|DB] [--no-usb3] [--keep-usb3] [--depth N]\n"
                "       openvrx-wsdr --list\n"
+               "       openvrx-wsdr --park   (switch idle RTL8812BU adapters back to USB 2)\n"
                "Streams frames on stdout (see the source header); commands on stdin: tune MHZ, gain auto|DB, quit.\n");
 }
 
@@ -277,6 +290,10 @@ bool parse(int argc, char **argv, Options &o) {
       o.gain_db = g == "auto" ? -1 : std::stod(g);
     } else if (a == "--no-usb3")
       o.usb3 = false;
+    else if (a == "--keep-usb3")
+      o.keep_usb3 = true;
+    else if (a == "--park")
+      o.park = true;
     else if (a == "--depth")
       o.depth = std::stoi(next());
     else if (a == "--list")
@@ -316,6 +333,18 @@ Found ensure_usb3(Found f) {
   return f;
 }
 
+// Switches an RTL8812BU at USB 3 back to USB 2 (it re-enumerates there, radio
+// off, until the next start switches it up again). Leaves it alone when another
+// program holds it: the switch claims interface 0 and gives up if that fails.
+void park_usb2(const Found &f) {
+  if (f.rtl_pid != wsdr::kPid8812bu || f.speed < LIBUSB_SPEED_SUPER)
+    return;
+  std::string detail;
+  const auto r = wsdr::request_usb2(f.rtl_pid, f.bus, f.port, &detail);
+  log("park at USB 2 (bus " + std::to_string(f.bus) + " port " + f.port + "): " + wsdr::usb3_switch_name(r) +
+      (detail.empty() ? "" : " (" + detail + ")"));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -324,6 +353,9 @@ int main(int argc, char **argv) {
   g_out = ::dup(STDOUT_FILENO);
   ::dup2(STDERR_FILENO, STDOUT_FILENO);
   std::signal(SIGPIPE, SIG_IGN);
+  // Stop cleanly on Ctrl+C / kill, so the adapter is released and parked.
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
 
   Options o;
   try {
@@ -341,6 +373,11 @@ int main(int argc, char **argv) {
       const std::string j = found_json(f) + "\n";
       write_all(reinterpret_cast<const uint8_t *>(j.data()), j.size());
     }
+    return 0;
+  }
+  if (o.park) {
+    for (const Found &f : adapters)
+      park_usb2(f);
     return 0;
   }
   if (adapters.empty()) {
@@ -476,6 +513,8 @@ int main(int argc, char **argv) {
   g_quit = true;
   rx.stop();
   rx.close();
+  if (!o.keep_usb3)
+    park_usb2(Found{f.vid, f.pid, f.rtl_pid, f.bus, f.port, caps.superspeed ? LIBUSB_SPEED_SUPER : f.speed});
   // The reader may sit in getline: stdin is the parent's, nothing to clean up.
   reader.detach();
   log("stopped");

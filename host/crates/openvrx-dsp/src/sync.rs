@@ -211,6 +211,9 @@ pub struct Tbc {
     notch443: Notch443,
     /// Standard deviation of the last timing innovation (input samples).
     innov_sd: f64,
+    /// Consecutive flywheeled lines up to and including the current one
+    /// (0 after a measured line), for the TORN type bit.
+    fly_run: u32,
     /// Offset (input samples) of the next line's own measured edge from its
     /// flywheel start, 0 when that line is cut on the flywheel.
     cut_off: f64,
@@ -307,6 +310,12 @@ fn resample_damage(src: &[u8], t0: f64, step: f64, out: &mut [u8]) {
 /// Burst-window variance below this multiple of the blanking noise variance
 /// counts as colour lost (a locked burst sits far above the noise).
 const BURST_LOST_RATIO: f64 = 3.0;
+
+/// TORN type bit: a measured line whose timing innovation exceeds this many
+/// samples per output pixel.
+const TORN_JUMP: f64 = 3.0;
+/// TORN type bit: lines of a flywheel run that count as torn.
+const TORN_FLY_LINES: u32 = 12;
 
 /// Cycles/px of the 4.43 MHz PAL subcarrier at the decode rate, and the pole
 /// radius of the notch below (0.9: a ~0.1 rad wide notch, a ~10-sample ring).
@@ -531,6 +540,7 @@ impl Tbc {
             scratch: Vec::new(),
             notch443: Notch443::new(),
             innov_sd: 1.0,
+            fly_run: 0,
             cut_off: 0.0,
             has_mag: true,
             step2: 0.0,
@@ -1813,7 +1823,12 @@ impl Tbc {
         if clicks > 0 {
             types |= dtype::CLICK;
         }
-        if flags.contains(LineFlags::FLYWHEEL) || flags.contains(LineFlags::RELOCK) {
+        // TORN: a relock, a measured timing jump of more than TORN_JUMP samples per
+        // output pixel, or the first TORN_FLY_LINES lines of a flywheel run. A long
+        // run indicates sustained sync loss.
+        self.fly_run = if measured { 0 } else { self.fly_run.saturating_add(1) };
+        let jump = measured && (innovation / step).abs() > TORN_JUMP;
+        if relock || jump || (!measured && self.fly_run <= TORN_FLY_LINES) {
             types |= dtype::TORN;
         }
         if flags.contains(LineFlags::SAMPLES_LOST) || flags.contains(LineFlags::NO_CARRIER) {
