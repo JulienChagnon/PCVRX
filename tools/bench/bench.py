@@ -68,10 +68,13 @@ EXE = ".exe" if platform.system() == "Windows" else ""
 DEFAULT_CLI = os.path.join(ROOT, "host", "target", "main", "release", "openvrx-cli" + EXE)
 DEFAULT_APP = os.path.join(ROOT, "host", "target", "main", "release", "pcvrx" + EXE)
 
-# Attenuator press and gap (ms), sent to att_ctl at the start of every run:
-# the AW8637 has missed every press of a sweep at 60, 150 and 400 ms, and
-# repeats when held about 2 s; 800 ms gives one step.
-PRESS_MS, GAP_MS = 800, 600
+# Attenuator press and gap (ms), sent to att_ctl at the start of every run by
+# every bench script (bench.py, t3u_ladder.py; lab_check warns on any other
+# value). The one place this timing is set: att_ctl.ino's default must match.
+# History: 800/600 from 2026-11-21; on 2026-12-21 presses of 400 ms
+# and longer no longer pulled the relay in, 150 ms clicked and stepped
+# (owner: 150/600 is the default from then on).
+PRESS_MS, GAP_MS = 150, 600
 
 # Picture counts as lost below this share of the reference's frames, or this
 # many dB of PSNR below the reference's own frame-to-mean PSNR.

@@ -67,8 +67,11 @@ static const int QUARTERS_MAX = 127;  // 31.75 dB in 0.25 dB units
 // 60/80 ms worked for weeks, then one sweep's presses were all missed by the AW8637 (it stayed at
 // 0 dB while the count went up); 400/600 ms worked. 150/150 then served until it too missed every
 // press of a sweep, and so did 400 ms. 800 ms gives exactly one step; held 2 s the AW8637 repeats
-// (5 steps). 800/600 since (1.4 s per click).
-static int press_ms = 800;
+// (5 steps). 800/600 from 2026-11-21. On 2026-12-21 the relay stopped pulling in at 400 ms and
+// longer (800, 1200, 2000, 3000 ms: no click, attenuator at 0) while 150 ms clicked and stepped
+// (4 presses = 1.00 dB on the LEDs). Owner's default since: 150/600. bench.py PRESS_MS/GAP_MS is the
+// value every script sends at the start of a run; keep both the same.
+static int press_ms = 150;
 static int gap_ms = 600;
 static int unit = 1;        // attenuator step size in 0.25 dB units (1, 2, 4, 40)
 static int position = -1;   // in 0.25 dB units, -1 = unknown until "home" or "at"

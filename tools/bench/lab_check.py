@@ -165,10 +165,12 @@ def main():
             warn.append("attenuator position unknown: confirm 0 dB on the LEDs, then 'at 0'")
         if "video=on" in r.get("vget", ""):
             warn.append("ESP32 video output is ON: make sure it is not wired to the VTX pad while the converter feeds it")
-        pm = re.search(r"press_ms=(\d+)", r.get("timing", ""))
-        if pm and int(pm.group(1)) < 800:
-            warn.append(f"attenuator presses are {pm.group(1)} ms: the AW8637 has missed every press of a sweep "
-                        "at 60, 150 and 400 ms (stuck at 0 dB); 'timing 800 600' or flash the current att_ctl")
+        from bench import PRESS_MS, GAP_MS
+        pm = re.search(r"press_ms=(\d+) gap_ms=(\d+)", r.get("timing", ""))
+        if pm and (int(pm.group(1)), int(pm.group(2))) != (PRESS_MS, GAP_MS):
+            warn.append(f"attenuator timing is {pm.group(1)}/{pm.group(2)} ms, not the bench default "
+                        f"{PRESS_MS}/{GAP_MS} (bench.py): presses may be missed; 'timing {PRESS_MS} {GAP_MS}' "
+                        "or flash the current att_ctl")
     except Exception as e:
         report["esp32"] = {"error": str(e)}
         warn.append(f"ESP32 not reachable at {a.esp32}: {e}")

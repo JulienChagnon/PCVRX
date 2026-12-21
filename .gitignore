@@ -56,3 +56,5 @@ Thumbs.db
 .DS_Store
 lab/results/cache/
 lab/results/*.log
+# arduino-cli build output
+tools/bench/att_ctl/build/
