@@ -285,14 +285,12 @@ impl Receiver {
         let pins = c5.pins().ok();
         let reply = c5.selftest(&SelftestMode::Walk)?;
         let fs = s.sample_format().sample_rate_hz();
-        let phase_len = reply.phase_us as f64 * 1e-6 * fs;
         let nl = lanes_of(&lanes, None).len();
-        let samples = (phase_len * (nl as f64 + 2.0) * 3.0) as usize;
-        let bytes = samples * lanes.word_bytes as usize;
+        let (phase_len, bytes, timeout) =
+            size_walk_capture(reply.phase_us, fs, nl, lanes.word_bytes as usize)?;
         let flags = stream_flags(&lanes, self.cfg.ifclk_inverted);
         let mut port = (self.ports)();
-        let secs = 2.0 + 3.0 * samples as f64 / fs;
-        let transfers = capture_once(port.as_mut(), flags, bytes, 64 * 1024, Duration::from_secs_f64(secs))?;
+        let transfers = capture_once(port.as_mut(), flags, bytes, 64 * 1024, timeout)?;
         let data: Vec<u8> = transfers.concat();
         Ok(analyze_walk(&data, &lanes, phase_len, pins.as_ref()))
     }
@@ -329,6 +327,31 @@ impl Drop for Receiver {
     fn drop(&mut self) {
         self.stop_stream();
     }
+}
+
+/// The largest `phase_us` the walk capture sizing accepts. The C5 firmware
+/// defaults to 1000 us and its console validates 10..10_000_000
+/// (PROTOCOL.md), so a larger value in a reply means a garbled console
+/// line; sizing from it asks `capture_once` for hundreds of GB with a
+/// timeout of hours instead of failing.
+const MAX_WALK_PHASE_US: u32 = 100_000_000;
+
+/// Sizes the walk capture from the self-test reply: the phase length in
+/// samples, the byte count for `capture_once` and its session timeout.
+/// Rejects a `phase_us` above [`MAX_WALK_PHASE_US`] with
+/// [`HwError::Protocol`]; at or below the limit the numbers are exactly
+/// the ones the sizing has always used.
+fn size_walk_capture(phase_us: u32, fs: f64, nl: usize, word_bytes: usize) -> Result<(f64, usize, Duration)> {
+    if phase_us > MAX_WALK_PHASE_US {
+        return Err(HwError::Protocol(format!(
+            "selftest reply phase_us {phase_us} is above the {MAX_WALK_PHASE_US} us limit"
+        )));
+    }
+    let phase_len = phase_us as f64 * 1e-6 * fs;
+    let samples = (phase_len * (nl as f64 + 2.0) * 3.0) as usize;
+    let bytes = samples * word_bytes;
+    let secs = 2.0 + 3.0 * samples as f64 / fs;
+    Ok((phase_len, bytes, Duration::from_secs_f64(secs)))
 }
 
 struct LiveCalibIo<'a> {
@@ -576,6 +599,29 @@ mod tests {
         // Streaming resumed into the same channel.
         assert!(r.blocks().recv_timeout(Duration::from_secs(3)).is_ok());
         assert!(fx2.with(|d| d.flags.contains(StartFlags::WIDTH16)));
+    }
+
+    #[test]
+    fn walk_sizing_rejects_a_huge_phase_us() {
+        let fs = 13_333_333.0;
+        let nl = 14;
+        let word_bytes = 2;
+        for phase_us in [0u32, 1000, MAX_WALK_PHASE_US] {
+            assert!(size_walk_capture(phase_us, fs, nl, word_bytes).is_ok());
+        }
+        for phase_us in [MAX_WALK_PHASE_US + 1, u32::MAX] {
+            assert!(matches!(
+                size_walk_capture(phase_us, fs, nl, word_bytes),
+                Err(HwError::Protocol(_))
+            ));
+        }
+        // Good input keeps the exact numbers the inline sizing used.
+        let (phase_len, bytes, timeout) = size_walk_capture(1000, fs, nl, word_bytes).unwrap();
+        let phase_len_ref = 1000.0 * 1e-6 * fs;
+        let samples = (phase_len_ref * (nl as f64 + 2.0) * 3.0) as usize;
+        assert_eq!(phase_len, phase_len_ref);
+        assert_eq!(bytes, samples * word_bytes);
+        assert_eq!(timeout, Duration::from_secs_f64(2.0 + 3.0 * samples as f64 / fs));
     }
 
     #[test]
