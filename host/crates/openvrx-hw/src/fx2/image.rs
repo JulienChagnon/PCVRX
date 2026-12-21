@@ -38,6 +38,9 @@ fn hex_err(line: usize, msg: impl Into<String>) -> HwError {
 }
 
 fn parse_hex_bytes(s: &str, line: usize) -> Result<Vec<u8>> {
+    if !s.is_ascii() {
+        return Err(hex_err(line, "non-ASCII hex digits"));
+    }
     if !s.len().is_multiple_of(2) {
         return Err(hex_err(line, "odd number of hex digits"));
     }
@@ -92,8 +95,17 @@ impl FirmwareImage {
             match rtype {
                 0x00 => {
                     if !data.is_empty() {
+                        let addr = base.checked_add(offset).ok_or_else(|| {
+                            hex_err(line, "base address plus record offset overflows 32 bits")
+                        })?;
+                        if addr.checked_add(count as u32).is_none() {
+                            return Err(hex_err(
+                                line,
+                                "segment end overflows the 32-bit address space",
+                            ));
+                        }
                         raw.push(Segment {
-                            addr: base + offset,
+                            addr,
                             data: data.to_vec(),
                         });
                     }
@@ -127,6 +139,12 @@ impl FirmwareImage {
         raw.sort_by_key(|s| s.addr);
         let mut out: Vec<Segment> = Vec::new();
         for seg in raw {
+            if seg.addr.checked_add(seg.data.len() as u32).is_none() {
+                return Err(hex_err(
+                    0,
+                    format!("segment at 0x{:08X} overflows the 32-bit address space", seg.addr),
+                ));
+            }
             if let Some(last) = out.last_mut() {
                 if seg.addr < last.end() {
                     // Overlap: allowed only if the bytes agree.
@@ -445,6 +463,61 @@ mod tests {
         };
         let c: Vec<(u16, usize)> = img.chunks(1024).map(|(a, d)| (a, d.len())).collect();
         assert_eq!(c, vec![(0, 1024), (1024, 1024), (2048, 452), (0x3000, 10)]);
+    }
+
+    #[test]
+    fn rejects_non_ascii_hex_digits() {
+        // "é" is two bytes, so `s.len()` is even but the slice at index 2 is
+        // not on a char boundary. Must be an error, not a panic.
+        assert!(FirmwareImage::parse_ihex(":a\u{e9}b\n:00000001FF\n").is_err());
+        assert!(FirmwareImage::parse_ihex(":a\u{e9}a\u{e9}\n:00000001FF\n").is_err());
+    }
+
+    #[test]
+    fn rejects_extended_linear_address_overflow() {
+        // Base 0xFFFF0000 with a data record at offset 0xFFFF gives address
+        // 0xFFFFFFFF; the segment end then overflows u32. In release the wrap
+        // makes check_fx2_ram accept the segment; in debug Segment::end()
+        // panics. Either way parse_ihex must reject it.
+        let text = format!(
+            "{}{}{}:00000001FF\n",
+            ihex_record(0x04, 0, &[0xFF, 0xFF]),
+            ihex_record(0x00, 0xFFFE, &[0xAA, 0xBB]),
+            ihex_record(0x00, 0xFFFF, &[0xCC]),
+        );
+        assert!(FirmwareImage::parse_ihex(&text).is_err());
+    }
+
+    #[test]
+    fn from_segments_rejects_overflowing_end() {
+        let segs = vec![
+            Segment {
+                addr: 0xFFFF_FFFF,
+                data: vec![1, 2],
+            },
+            Segment {
+                addr: 0xFFFF_FFFF,
+                data: vec![1, 2],
+            },
+        ];
+        assert!(FirmwareImage::from_segments(segs).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_empty_and_oversized_records() {
+        assert!(FirmwareImage::parse_ihex("").is_err(), "empty");
+        assert!(
+            FirmwareImage::parse_ihex(":0300000002\n:00000001FF\n").is_err(),
+            "truncated mid-record"
+        );
+        assert!(
+            FirmwareImage::parse_ihex(":FF00000000000001FF\n:00000001FF\n").is_err(),
+            "length byte 255, record far too short"
+        );
+        assert!(
+            FirmwareImage::parse_ihex("this is not intel hex\n").is_err(),
+            "garbage without a colon"
+        );
     }
 
     #[test]
