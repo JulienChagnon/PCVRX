@@ -72,8 +72,9 @@ reference's or fewer than half its frames decode.
 
 ## Running a sweep
 
-Build the tools once (`cargo build --release -p openvrx-cli` in `host`),
-set the C5 once with `tools/c5cmd.py` (`tune`, `lanes`, `clk`, `gain`,
+Build the tools once (`cargo build --release -p openvrx-cli --target-dir
+target/main` in `host`: `bench.py` looks there, or pass another build with
+`--cli`), set the C5 once with `tools/c5cmd.py` (`tune`, `lanes`, `clk`, `gain`,
 `save`), put the C5 on its own power, plug in the FX2. A fixed-gain sweep
 needs the C5's gain loop off (`agc off`, then `save`); with it on, the
 sweep measures the whole receiver as it flies (`--gains auto`).
@@ -97,7 +98,7 @@ With the C5's USB and the FX2 on the same PC (the Fedora bench host, or a
 hub), the script also sets the gain:
 
 ```
-python3 tools/bench/bench.py --fixed-db 70 --att esp32:/dev/ttyUSB0 \
+python3 tools/bench/bench.py --fixed-db 70 --att esp32:socket://openvrx-bench.local:2323 \
     --c5 /dev/ttyACM0 --gains auto,48,56,64,72 --steps 0:31.75:1 \
     --lanes 4x4top --clk 9 --mhz 5880
 ```
@@ -136,19 +137,19 @@ is a small Arduino sketch for any ESP32 that presses them:
 3. One click of + adds 0.25 dB. The seven LEDs show the value in binary,
    weights 0.25, 0.5, 1, 2, 4, 8, 16 dB (add the lit ones): 1 click =
    0.25, 2 = 0.5, 3 = 0.75 (0.5 + 0.25), 4 = 1 dB, 127 clicks = 31.75 dB.
-   A 2 dB sweep step is 8 clicks, about 11 s at the default timing (800 ms
-   press, 600 ms gap). Shorter presses have been missed: at 60, 150 and
-   400 ms every press of a sweep was lost and it stayed at 0 dB while the
-   count went up. Held for about 2 s the attenuator repeats (one press gave
-   5 steps), so a press must not be much longer either. `bench.py` sends the
-   timing at the start of every run.
+   A 2 dB sweep step is 8 clicks, about 6 s at the default timing (150 ms
+   press, 600 ms gap). The press length that works depends on the relay and
+   the attenuator, and it has changed on the same bench: a wrong one loses
+   every press, so the sweep stays at 0 dB while the count goes up. Held for
+   about 2 s the attenuator repeats (one press gave 5 steps). The default is
+   `PRESS_MS` and `GAP_MS` in `bench.py`, sent at the start of every run.
    `bench.py --att-step` defaults to 0.25. If + and - together selects a
    coarser step on your unit, a coarser step means fewer clicks; set it on
    the attenuator and pass the same value to `--att-step`.
 4. Flash with the Arduino IDE or `arduino-cli` (board "ESP32 Dev Module").
 5. Serial 115200: `step 0.25` (dB per click, the default), `at 0`
    (the value the LEDs show now, no presses), `set 12`, `get`,
-   `press + 4`, `timing 800 600` (press and gap in ms, the default; the
+   `press + 4`, `timing 150 600` (press and gap in ms, the default; the
    ESP32 cannot see a missed press, so check the LEDs after the first step
    of a sweep).
 
@@ -164,7 +165,7 @@ sketch. Then `home` works (presses - until 0 dB) and sweeps run without
 any hand steps.
 
 There is no readback: after a sweep, check that the LEDs show what `get`
-says. If they do not, raise `timing`.
+says. If they do not, try another press length with `timing`.
 
 ## Standalone VTX and the ESP32 wiring
 
@@ -276,7 +277,7 @@ replays one frame, so relay presses never disturb it.
   `tools/bench/att_ctl/test/ntsc_frame_test.c` checks the frame on the PC
   (build line in the file).
 
-## Ground truth: the camera's CVBS on an MS2107 (planned, not yet run)
+## Ground truth: the camera's CVBS on an MS2107
 
 The P25 pattern has no colour and little detail, and the strongest sweep
 step still carries receiver noise. The camera's own analog signal, taken

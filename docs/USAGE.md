@@ -1,15 +1,36 @@
 # Using OpenVRX: commands for every board and the app
 
-All commands are for PowerShell on Windows. Paths assume the repo at
-`D:\SOFTWARE DEV\OpenVRX`. Build first (once, and after code changes):
+The app is `pcvrx`; the offline and bench tool is `openvrx-cli`. Build first
+(once, and after code changes).
+
+Linux, from the repo root (`bash tools/bench/setup-fedora.sh` installs the
+build tools and udev rules on Fedora):
+
+    cd host
+    cargo build --release -p openvrx -p openvrx-cli
+    cargo build --release -p openvrx-hw --examples
+
+Windows, in PowerShell, with the repo at `D:\SOFTWARE DEV\OpenVRX`:
 
     cd "D:\SOFTWARE DEV\OpenVRX\host"; . ..\tools\env.ps1
-    $env:CARGO_TARGET_DIR = "target\main"; cargo build --release -p openvrx; cargo build --release -p openvrx-hw --examples
+    cargo build --release -p openvrx -p openvrx-cli; cargo build --release -p openvrx-hw --examples
 
-Built programs land in `host\target\main\release\` (the app) and
-`host\target\main\release\examples\` (the FX2 tools).
+Built programs land in `host/target/release/` (the app and `openvrx-cli`)
+and `host/target/release/examples/` (the FX2 tools). If `CARGO_TARGET_DIR`
+is set, they land there instead.
+
+The board commands below are written for Windows. On Linux drop `.exe`, use
+`/` in paths, `python3` for `& $py`, and `/dev/ttyACM0` for `COM9`.
 
 ## The receiver app
+
+With the Wi-Fi adapter, the main receiver (Linux only; bridge build and
+one-time setup in `host/wsdr/README.md`):
+
+    host/target/release/pcvrx --mhz 5880
+
+Then pick Signal source: Wi-Fi adapter in the Esc menu. Here `--mhz` tunes
+the adapter; `--lanes`, `--clk` and `--control` are for the C5 and FX2 only.
 
 For the T3U at 40 MS/s, set `OPENVRX_SPLIT_CHROMA=1` in the environment
 before launch to try separate colour recovery. It is experimental and off
@@ -18,7 +39,10 @@ by default. Unset it to return to normal operation. For CLI replay, add
 adaptive video filtering and a past-only deinterlacer. The line export
 continues to report the primary composite signal.
 
-    & "D:\SOFTWARE DEV\OpenVRX\host\target\main\release\pcvrx.exe" --lanes 4x4top --clk 9 --mhz 5880
+With the C5 and FX2, the backup, on Linux and on Windows:
+
+    host/target/release/pcvrx --lanes 4x4top --clk 9 --mhz 5880
+    & "D:\SOFTWARE DEV\OpenVRX\host\target\release\pcvrx.exe" --lanes 4x4top --clk 9 --mhz 5880
 
 Only the FX2 goes on the PC's USB (FX2-only, the default). The C5 runs on
 its own power with the settings it saved, so tell the app what those are:
@@ -27,7 +51,7 @@ its own power with the settings it saved, so tell the app what those are:
 |---|---|
 | `--lanes PRESET` | lane layout the C5 saved: 8x8, 7x7, 6x6, 5x5, 4x4top, 4x4fine, 4x4ultra |
 | `--clk DIV` | sample clock divider the C5 saved: 6 (40 MS/s), 9 (26.67), 12 (20), 18 (13.33) |
-| `--mhz MHZ` | the C5's saved channel, for the OSD and recordings only (the app cannot read it in FX2-only mode) |
+| `--mhz MHZ` | channel: tunes the Wi-Fi adapter, or the C5 with `--control c5`; in FX2-only mode it is the C5's saved channel, for the OSD and recordings only (the app cannot read it) |
 | `--control c5` | the C5 console is on USB too: the app tunes, sets gain, calibrates the sampling phase |
 | `--hd3` | Fat Shark HD3 mode: fullscreen, 5:3 geometry, goggle-safe OSD |
 | `--fullscreen` | start fullscreen |
@@ -35,7 +59,7 @@ its own power with the settings it saved, so tell the app what those are:
 | `--present immediate\|mailbox\|fifo` | swap chain mode (latency vs tearing) |
 | `--source test` | built-in test patterns, no hardware |
 | `--run-for SECONDS` | run, print latency statistics, exit |
-| `--settings PATH` | settings file (default `%APPDATA%\OpenVRX\settings.json`) |
+| `--settings PATH` | settings file (default `$HOME/.config/openvrx/settings.json` on Linux, `%APPDATA%\OpenVRX\settings.json` on Windows) |
 
 ### Keys (F1 shows them in the app)
 
@@ -155,7 +179,7 @@ started in safe mode on default settings. Full command list:
 `docs/PROTOCOL.md` section 1. Raceband: R1 5658, R2 5695, R3 5732,
 R4 5769, R5 5806, R6 5843, R7 5880, R8 5917.
 
-## The FX2 bridge (tools in `host\target\main\release\examples\`)
+## The FX2 bridge (tools in `host\target\release\examples\`)
 
 The FX2 keeps its firmware in RAM; the app and these tools load it after
 every plug-in.
@@ -176,8 +200,12 @@ Wiring tables: `docs/HARDWARE.md`. Board pinouts: `docs/PINOUTS.md`.
     openvrx-cli decode  REC [OUT_DIR] [FRAMES]   decoded frames as PNG
     openvrx-cli record  OUT_BASE --lanes 4x4top --clk 9 [--seconds 5] [--mhz 5880] [--gain 56]
     openvrx-cli score   REC [--ref REC] [--frames 30] [--skip 10]
+    openvrx-cli timeline REC [--window S]         the whole recording in rows of S seconds
     openvrx-cli lines   REC OUT.csv [--demod polar|lut|ls|pll|ekf] [--burst]
+    openvrx-cli phasecal --lanes P --clk D        cleanest C5 sample clock edge (needs the C5 console)
+    openvrx-cli scan    --lanes P --clk D         band scan, names the transmitters (needs the C5 console)
 
+Every option is listed in the header of `host/apps/openvrx-cli/src/main.rs`.
 `record` captures FX2-only without the app window; `score` prints one JSON
 line (lock, C/N, clipping, frames, PSNR against a reference recording).
 Attenuation sweeps built on them: `docs/BENCH.md`. Decoded frames and

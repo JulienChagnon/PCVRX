@@ -1,5 +1,9 @@
 # OpenVRX hardware: wiring a C5 receiver to an FX2LP board
 
+The C5 and FX2 pair is the backup receiver. The main one is an RTL8812BU
+Wi-Fi adapter (TP-Link Archer T3U Plus), which needs no wiring: see
+[host/wsdr/README.md](../host/wsdr/README.md).
+
 This page covers the radio head side: which ESP32-C5 pin goes to which FX2LP
 pin for every lane preset, the FX2 control-pin ties, grounding, drive
 strength, power, and which preset to wire first. The lane presets are the
