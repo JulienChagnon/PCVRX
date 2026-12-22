@@ -184,10 +184,11 @@ fn rows_follow_arriving_lines() {
         c.denoise.chroma_nr = chroma;
         c
     };
-    // Comb (2 lines) + repair (2) + deinterlace (2) + denoise (1-2):
-    // under 14 frame rows, about 0.45 ms behind the newest line.
+    // Comb (2 lines) + dot grade (1, it needs the line below) + repair (2)
+    // + deinterlace (2) + denoise (1-2): under 16 frame rows, about 0.5 ms
+    // behind the newest line.
     let base = row_lag(&cfg(VideoConfig::balanced(std), false), std);
-    assert!(base < 14, "row lag {base}");
+    assert!(base < 16, "row lag {base}");
     // The chroma smoother's vertical pass looks 3 box half-widths ahead:
     // Low latency caps it at 2 rows of sigma (6 rows more at most);
     // Balanced on a clean signal (sigma 3) about 9 rows more (it grows to

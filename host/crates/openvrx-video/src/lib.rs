@@ -32,6 +32,7 @@ pub mod combiner;
 pub mod debug_png;
 pub mod deinterlace;
 pub mod denoise;
+pub mod dots;
 pub mod encoder;
 pub mod metrics;
 pub mod motion;

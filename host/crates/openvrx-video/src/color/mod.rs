@@ -593,7 +593,10 @@ impl ColorDecoder {
         }
 
         // 5. Phase B: active line j needs phase A of decode lines j and j+1.
-        let b_new = work.a_done.saturating_sub(1).min(work.active_lines);
+        // With the dot grade on, line j also waits for decode line j + 2 (its
+        // lower neighbour) unless phase A is finished.
+        let lag = if crate::dots::enabled() && work.a_done < n_dec { 2 } else { 1 };
+        let b_new = work.a_done.saturating_sub(lag).min(work.active_lines);
         let b0 = work.b_done;
         if b_new > b0 {
             let w = k.p.active_width();
@@ -631,6 +634,21 @@ impl ColorDecoder {
                 }
                 out.quality[j] = q;
                 out.source[j] = field.source[first + j];
+            }
+            // Dot grade on the separated luma of phase A: active line j is
+            // decode line j + 1, its neighbours j and j + 2 are done (see lag).
+            if crate::dots::enabled() {
+                let yr = &work.y_raw;
+                for j in b0..b_new {
+                    let i = j + 1;
+                    let dn = (i + 1 < n_dec).then(|| &yr[(i + 1) * w..(i + 2) * w]);
+                    crate::dots::grade_row(
+                        Some(&yr[(i - 1) * w..i * w]),
+                        &yr[i * w..(i + 1) * w],
+                        dn,
+                        &mut out.damage[j * w..(j + 1) * w],
+                    );
+                }
             }
             if out.first_ns == 0 {
                 out.first_ns = field.first_ns;
