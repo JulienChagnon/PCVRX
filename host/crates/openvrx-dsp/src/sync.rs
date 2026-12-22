@@ -127,6 +127,9 @@ pub struct SyncReport {
     pub lines_out: u64,
     /// Times the levels had collapsed and a search re-measured them.
     pub level_resets: u64,
+    /// Times the vertical integrator re-phased the frame line counter (no
+    /// vertical sync matched, the field's blanking sat inside the picture).
+    pub vphase_fixes: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -214,6 +217,11 @@ pub struct Tbc {
     /// Consecutive flywheeled lines up to and including the current one
     /// (0 after a measured line), for the TORN type bit.
     fly_run: u32,
+    /// Vertical integrator: per frame line, the running share of the line's
+    /// samples below the slicer (about 0.85 on a broad-pulse line, 0.07 on
+    /// others), and the frames averaged since it was last reset.
+    vprof: Vec<f32>,
+    vprof_frames: u32,
     /// Offset (input samples) of the next line's own measured edge from its
     /// flywheel start, 0 when that line is cut on the flywheel.
     cut_off: f64,
@@ -316,6 +324,19 @@ const BURST_LOST_RATIO: f64 = 3.0;
 const TORN_JUMP: f64 = 3.0;
 /// TORN type bit: lines of a flywheel run that count as torn.
 const TORN_FLY_LINES: u32 = 12;
+
+/// Vertical integrator (the noise-proof vertical sync of analogue sets: one
+/// average over many lines instead of a pulse-width decision per half line).
+/// Weight of a new frame in the per-line profile.
+const VPROF_ALPHA: f32 = 0.25;
+/// Frames averaged before the profile may re-phase the frame line counter.
+const VPROF_MIN_FRAMES: u32 = 4;
+/// Only re-phase after this many fields without a matched vertical sync.
+const VPROF_STALE_FIELDS: u64 = 2;
+/// Required lead of the best phase over the current one, summed over the six
+/// broad-pulse lines (a broad line reads about 0.8 above a picture line, so a
+/// real roll leads by about 4.5).
+const VPROF_MARGIN: f32 = 1.5;
 
 /// Cycles/px of the 4.43 MHz PAL subcarrier at the decode rate, and the pole
 /// radius of the notch below (0.9: a ~0.1 rad wide notch, a ~10-sample ring).
@@ -541,6 +562,8 @@ impl Tbc {
             notch443: Notch443::new(),
             innov_sd: 1.0,
             fly_run: 0,
+            vprof: Vec::new(),
+            vprof_frames: 0,
             cut_off: 0.0,
             has_mag: true,
             step2: 0.0,
@@ -1450,8 +1473,72 @@ impl Tbc {
         if self.frame_line == 1 || self.frame_line == par.lines_per_field[0] + 1 {
             self.field_seq += 1;
         }
+        self.vertical_integrate(std, t_start, line_end, fl);
         self.report.locked = !self.searching;
         self.report.line_period = self.p;
+    }
+
+    /// Vertical integrator, the fallback when no vertical sync matches for a
+    /// while: averages per frame line the share of the line below the slicer.
+    /// The broad-pulse lines stand out by that average even when noise breaks
+    /// every pulse into pieces the width test rejects. When they sit elsewhere
+    /// than the counter says (the picture shows its blanking as a black band,
+    /// rolled), the counter is re-phased onto them.
+    fn vertical_integrate(&mut self, std: VideoStandard, a: f64, b: f64, fl: u16) {
+        let lpf = std.params().lines_per_frame as usize;
+        if self.vprof.len() != lpf {
+            self.vprof = vec![0.0; lpf];
+            self.vprof_frames = 0;
+        }
+        let lo = a.ceil() as i64 - self.base as i64;
+        let hi = b.floor() as i64 - self.base as i64;
+        if fl == 0 || lo < 0 || hi as usize > self.s.len() || hi - lo < 16 {
+            return;
+        }
+        let x = &self.s[lo as usize..hi as usize];
+        let below = x.iter().filter(|&&v| v < self.thr).count() as f32 / x.len() as f32;
+        let i = (fl as usize - 1) % lpf;
+        let w = if self.vprof_frames == 0 { 1.0 } else { VPROF_ALPHA };
+        self.vprof[i] += w * (below - self.vprof[i]);
+        if i != lpf - 1 {
+            return;
+        }
+        self.vprof_frames += 1;
+        let field = std.params().lines_per_field[0] as u64;
+        let stale = self
+            .last_vsync
+            .is_none_or(|v| self.line_n.saturating_sub(v) > VPROF_STALE_FIELDS * field);
+        if self.vprof_frames < VPROF_MIN_FRAMES {
+            return;
+        }
+        // First broad-pulse line of each field (0-based frame line), as in field_detect.
+        let (v1, v2) = match std {
+            VideoStandard::Ntsc => (3usize, 265usize),
+            VideoStandard::Pal => (0, 312),
+        };
+        let score = |o: usize| -> f32 {
+            (0..3)
+                .map(|k| self.vprof[(v1 + k + o) % lpf] + self.vprof[(v2 + k + o) % lpf])
+                .sum()
+        };
+        let (mut best, mut best_o) = (score(0), 0usize);
+        for o in 1..lpf {
+            let sc = score(o);
+            if sc > best {
+                best = sc;
+                best_o = o;
+            }
+        }
+        if !stale || best_o == 0 || best - score(0) < VPROF_MARGIN {
+            return;
+        }
+        // The broad pulses sit best_o lines later than the counter says, so the
+        // next line's true frame line is best_o lower.
+        let next = self.frame_line as usize - 1;
+        self.frame_line = ((next + lpf - best_o) % lpf) as u16 + 1;
+        self.vprof.rotate_left(best_o);
+        self.field_seq += 1;
+        self.report.vphase_fixes += 1;
     }
 
     /// Matches the half-line pulse pattern around the broad pulses.
