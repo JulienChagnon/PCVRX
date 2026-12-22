@@ -1,8 +1,8 @@
 # openvrx-wsdr: the Wi-Fi adapter source
 
-OpenVRX can take its samples from a Realtek RTL8812BU USB Wi-Fi adapter
-instead of the FX2 + C5 receivers: the TP-Link Archer T3U (`2357:012d`),
-T3U Plus (`2357:0138`), T4U v3 (`2357:0115`) or any `0bda:b812` board. The
+OpenVRX's main receiver is a Realtek RTL8812BU USB Wi-Fi adapter (the
+ESP32-C5 and FX2 pair is the backup): the TP-Link Archer T3U Plus
+(`2357:0138`), T3U (`2357:012d`), T4U v3 (`2357:0115`) or any `0bda:b812` board. The
 RTL8812CU / EU (`0bda:c812`, `0bda:a81a`) run the same code. The chip's
 logic-analyser tap streams its raw 12-bit ADC samples of both antennas
 (paths A and B) over USB, so one adapter is a two-antenna receiver with a
@@ -102,14 +102,14 @@ hardware centre, not the channel.
 
 The chip's own AGC is Wi-Fi's: it acts on Wi-Fi packets and leaves an
 analog FPV signal at its starting gain. Then a VTX within a metre or two
-drives the ADC into its rails (FM clicks, seen as speckles all over the
-picture) while a far one sits a few ADC steps above zero. So the bridge
-always runs at a fixed gain, and with AGC ticked OpenVRX moves it
-itself (`GainLoop` in `apps/openvrx/src/backend/wifi.rs`): about every
-40 ms it keeps the stronger antenna's level in a band below full scale,
-and takes the gain down at once when samples reach the rails. The 8812BU
-applies a new gain without restarting its stream. The OSD shows the gain
-in use ("AGC 18dB").
+overloads the analog stages before the ADC (FM clicks, seen as speckles all
+over the picture) while a far one sits a few ADC steps above zero. So the
+bridge always runs at a fixed gain, and with AGC ticked OpenVRX moves it
+itself (`apps/openvrx/src/backend/wifi_gain.rs`): once per field or two it
+looks at the stronger antenna's level and changes the gain when that leaves
+a wide band, set below the level where the analog stages compress. The
+8812BU applies a new gain without restarting its stream. The OSD shows the
+gain in use ("AGC 18dB"). Untick AGC to set a fixed gain by hand.
 
 ## Combining the two antennas
 
@@ -128,8 +128,9 @@ Record (R) keeps both antennas: antenna A as receiver 0 and B as
 receiver 1 of the recording, each in the 8x8 word format (8 bits per I and
 Q, after the DC removal, before combining). That is 80 MB/s at 20 MS/s and
 160 MB/s at 40 MS/s, about 290 GB an hour at 20 MS/s. Each antenna is scaled
-by a power of two so its level fills the 8 bits; the gain changes and the
-adapter's tuning offset are events in the recording, and `openvrx-cli`
-(`decode`, `score`, `timeline`, `lines`) undoes them and combines the
-antennas again, so a replay matches the live picture. The format is
+by a power of two so its level fills the 8 bits; the changes of that scale
+and the adapter's tuning offset are events in the recording, and
+`openvrx-cli` (`decode`, `score`, `timeline`, `lines`) undoes them and
+combines the antennas again, so a replay matches the live picture. Changes
+of the adapter's own gain are logged too (`wifi_gain`). The format is
 described in `openvrx_hw::wsdr::rec`.

@@ -299,8 +299,10 @@ mod tests {
     /// A Wi-Fi adapter recording as the app writes it: FM video on two
     /// antennas (B 4 dB weaker, turned 1 rad, 2.5 samples early, own
     /// noise), 1.25 MHz off the adapter's centre, 0.5 s at 20 MS/s, with
-    /// bank `gap` lost. `paths` 1 keeps antenna A only.
-    fn write_recording(base: &Path, paths: usize, gap: u64) -> PathBuf {
+    /// bank `gap` lost. `paths` 1 keeps antenna A only. `gains`: from each
+    /// (bank, dB) on, the adapter's gain relative to the start, logged and
+    /// with the 8-bit scale set anew, as the app does.
+    fn write_recording(base: &Path, paths: usize, gap: u64, gains: &[(u64, f32)]) -> PathBuf {
         let (fs, shift, n) = (20e6, 1.25e6, 8192usize);
         let mut gen = SigGen::new(SigSpec {
             sample_format: SampleFormat::from_preset(LanePreset::I8Q8, 6),
@@ -337,8 +339,18 @@ mod tests {
                 ant[1].push(x2[2 * k + 32 + 5] * rot * 150.0 + g(&mut rb));
             }
             x2.drain(..2 * n);
+            let db = gains.iter().rev().find(|g| g.0 <= bank).map_or(0.0, |g| g.1);
+            ant.iter_mut().flatten().for_each(|z| *z *= 10f32.powf(db / 20.0));
             if bank == gap {
                 continue;
+            }
+            if gains.iter().any(|g| g.0 == bank) {
+                let mut f = serde_json::Map::new();
+                f.insert("db".into(), serde_json::json!(30.4 + db));
+                let at = w.bytes_written(0);
+                w.log_event(&Event::new(Some(0), 0, Some(at), EventKind::Other { kind: rec::GAIN_EVENT.into(), fields: f }))
+                    .unwrap();
+                qz.iter_mut().for_each(rec::Quantizer::reset);
             }
             if bank == 0 {
                 let mut f = serde_json::Map::new();
@@ -374,7 +386,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut cn = Vec::new();
         for paths in [1, 2] {
-            let p = write_recording(&dir.join(format!("p{paths}")), paths, 300);
+            let p = write_recording(&dir.join(format!("p{paths}")), paths, 300, &[]);
             let r = Recording::open(&p).unwrap();
             assert!(is_adapter(&r));
             let mut frames = 0;
@@ -390,5 +402,36 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
         assert!(cn[1] > cn[0] + 1.0, "combined {} vs A {}", cn[1], cn[0]);
+    }
+
+    /// The app's gain loop at work while recording: the largest step down
+    /// it makes and two steps back up. Offline decoding keeps its lock and
+    /// loses no more than a few lines against the same signal at one gain.
+    #[test]
+    fn adapter_recordings_with_gain_changes_replay() {
+        let dir = std::env::temp_dir().join(format!("openvrx-feed-gain-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let steps = [(400, -22.8), (600, -11.4), (900, -3.8)];
+        let mut got = Vec::new();
+        for (name, gains) in [("fixed", &[][..]), ("moved", &steps[..])] {
+            let p = write_recording(&dir.join(name), 2, u64::MAX, gains);
+            let r = Recording::open(&p).unwrap();
+            let logged = r.events().for_rx(0).filter(|e| e.kind.name() == rec::GAIN_EVENT).count();
+            assert_eq!(logged, gains.len());
+            let mut frames = 0;
+            let (lines, st) = crate::walk_frames(&r, false, openvrx_dsp::DemodKind::Polar, "raw", None, |_| {
+                frames += 1;
+                Ok(true)
+            })
+            .unwrap();
+            eprintln!("{name}: {lines} lines, {frames} frames, lock {:?}, C/N {:.1} dB", st.lock, st.cn_db);
+            assert_eq!(st.lock, openvrx_dsp::LockState::Locked);
+            got.push((lines, frames, st.cn_db));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let (fixed, moved) = (got[0], got[1]);
+        assert!(moved.0 + 10 >= fixed.0, "lines {} vs {}", moved.0, fixed.0);
+        assert!(moved.1 + 1 >= fixed.1, "frames {} vs {}", moved.1, fixed.1);
+        assert!((moved.2 - fixed.2).abs() < 0.7, "C/N {} vs {}", moved.2, fixed.2);
     }
 }

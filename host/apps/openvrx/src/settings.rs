@@ -749,7 +749,7 @@ pub struct WifiSettings {
     /// low-pass) and costs some detail.
     pub rate_msps: u32,
     pub diversity: WifiDiversity,
-    /// None: OpenVRX's gain loop (`backend::wifi::GainLoop`; the chip's own
+    /// None: OpenVRX's gain loop (`backend::wifi_gain`; the chip's own
     /// AGC is never used); else a fixed gain in dB.
     pub gain_db: Option<f32>,
     /// FM polarity: true when sync is the highest frequency. The T3U

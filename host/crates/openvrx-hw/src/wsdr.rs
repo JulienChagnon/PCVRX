@@ -531,13 +531,18 @@ pub mod rec {
 
     /// `ReceiverInfo::board` of the two antennas.
     pub const BOARD: [&str; 2] = ["wifi-adapter-a", "wifi-adapter-b"];
-    /// Event kind of a gain change (fields: `gain`, linear).
+    /// Event kind of a change of the 8-bit scale (fields: `gain`, linear).
     pub const SCALE_EVENT: &str = "wifi_scale";
     /// Event kind (receiver 0) of the residual shift the samples carry:
     /// the channel sits `hz` above the adapter's centre (fields `hz`,
     /// `centre_hz`). The recording is taken before the shift; a replay
     /// shifts by -hz after combining, as live does.
     pub const SHIFT_EVENT: &str = "wifi_shift";
+    /// Event kind (receiver 0, for both antennas) of the adapter's own gain
+    /// from this byte on (field `db`; null: a change was under way in this
+    /// bank). For information: the samples are recorded after that gain, so
+    /// a decoder has nothing to undo and may ignore it.
+    pub const GAIN_EVENT: &str = "wifi_gain";
     /// Wanted complex RMS, in 8-bit steps (full scale 127).
     const TARGET_RMS: f32 = 32.0;
     /// The gain changes when the RMS leaves this band (a factor of 4:

@@ -21,6 +21,7 @@
 //! both antennas, 8 bits each, after the DC removal (`openvrx_hw::wsdr::rec`),
 //! so a replay combines them again (`openvrx-cli` does).
 
+use super::wifi_gain::{gain_step_db, BankLevel, GainLoop, LevelMeter, AGC_START_DB};
 use super::live::{route_lines, DspCmd, DspShared, DspThread, RecMsg, RecTap, Routes, STATUS_NS};
 use openvrx_format::{Event, EventKind, ReceiverInfo};
 use openvrx_hw::wsdr::rec;
@@ -52,147 +53,11 @@ pub struct WifiLive {
     pub paths: Mutex<Option<TwoPathStats>>,
     /// Mean power per antenna over the last bank, dB re 1 ADC unit^2.
     pub path_db: Mutex<[f32; 2]>,
-    /// Gain the adapter reported for the last bank (< 0: AGC).
+    /// Gain of the last bank whose gain is known (< 0: none yet). Banks a
+    /// change was under way in keep the one before.
     pub gain_db: Mutex<f32>,
     /// Raw sample levels for the gain loop, since it last looked.
     level: Mutex<LevelMeter>,
-}
-
-/// Raw level of the banks captured at one gain (10-bit units, full scale
-/// +-512 per component).
-#[derive(Clone, Debug, Default)]
-struct LevelMeter {
-    gain_db: f32,
-    /// Samples per antenna.
-    samples: u64,
-    /// Samples with I or Q at the ADC's rails (either antenna).
-    rail: u64,
-    /// Sum of |x|^2 per antenna.
-    power: [f64; 2],
-}
-
-/// |I| or |Q| at or past this is at the ADC's rail (12-bit +-2048 is
-/// +-512 in these units).
-const RAIL: f32 = 496.0;
-
-impl LevelMeter {
-    fn add(&mut self, gain_db: f32, a: &[Complex32], b: &[Complex32]) {
-        if gain_db != self.gain_db {
-            *self = LevelMeter { gain_db, ..LevelMeter::default() };
-        }
-        self.samples += a.len() as u64;
-        for (k, x) in [a, b].into_iter().enumerate() {
-            let mut p = 0.0f64;
-            let mut rail = 0u64;
-            for z in x {
-                p += z.norm_sqr() as f64;
-                rail += u64::from(z.re.abs() >= RAIL || z.im.abs() >= RAIL);
-            }
-            self.power[k] += p;
-            self.rail += rail;
-        }
-    }
-}
-
-/// The gain loop the adapter needs: the chip's own AGC is Wi-Fi's (it acts
-/// on packets) and leaves an analog FPV signal at its starting gain, so a
-/// VTX within a metre or two drives the ADC into its rails (FM clicks:
-/// speckles all over the picture) and a far one sits a few ADC steps
-/// above zero. This keeps the stronger antenna's RMS in a band below full
-/// scale with fixed gains, which the 8812BU applies without restarting
-/// the stream; clipping takes the gain down at once.
-///
-/// A real FPV signal has a large crest factor (fades, multipath, Wi-Fi
-/// bursts in the 20/40 MHz capture), so the RMS that is "weak" and the gain
-/// at which the odd peak reaches the rails can be only a few dB apart. A
-/// plain band loop then cycles between them several times a second, and
-/// every change is a level step in the picture. So clipping also sets a
-/// ceiling just under the gain that clipped; the loop does not climb past
-/// it, and the ceiling relaxes slowly (the quad may have moved away).
-#[derive(Clone, Debug)]
-pub struct GainLoop {
-    /// Gain asked for last.
-    pub gain_db: f32,
-    pub max_db: f32,
-    /// Highest gain allowed to climb to (lowered by clipping).
-    ceiling_db: f32,
-    /// Signal time seen by the loop (s), from the meters' sample counts.
-    t: f64,
-    /// When the gain last went up (s, on `t`).
-    last_up: f64,
-}
-
-/// Gain the bridge starts at under the gain loop.
-pub const AGC_START_DB: f32 = 30.0;
-
-impl GainLoop {
-    /// Complex RMS kept between these (10-bit units): an FM carrier's I and
-    /// Q peak at its RMS, so HI leaves room for noise and fades upward.
-    const LO: f64 = 80.0;
-    const HI: f64 = 300.0;
-    const TARGET: f64 = 160.0;
-    /// Data needed at one gain before deciding (s).
-    const WINDOW_S: f64 = 0.04;
-    /// Share of samples at the rails that takes the gain down: a few
-    /// isolated peaks cost a click or two, not worth a level step.
-    const RAIL_SOME: f64 = 1e-3;
-    const RAIL_MANY: f64 = 0.01;
-    /// The ceiling sits this far under a gain that clipped, and relaxes
-    /// upward at this rate.
-    const CEILING_MARGIN_DB: f32 = 2.0;
-    const CEILING_RELAX_DB_PER_S: f64 = 0.5;
-    /// Upward steps: at most this big, at most this often.
-    const UP_MAX_DB: f64 = 3.0;
-    const UP_EVERY_S: f64 = 0.25;
-
-    pub fn new(gain_db: f32, max_db: f32) -> GainLoop {
-        GainLoop { gain_db, max_db, ceiling_db: max_db, t: 0.0, last_up: f64::NEG_INFINITY }
-    }
-
-    /// The next gain for what `m` saw, or None to keep it. `m` must hold
-    /// banks captured at the gain last asked for.
-    fn step(&mut self, m: &LevelMeter, fs: f64, paths: usize) -> Option<f32> {
-        // Banks still at an older gain, or a change under way (< 0).
-        if (m.gain_db - self.gain_db).abs() > 0.6 || (m.samples as f64) < Self::WINDOW_S * fs {
-            return None;
-        }
-        let dt = m.samples as f64 / fs;
-        self.t += dt;
-        self.ceiling_db = (self.ceiling_db as f64 + Self::CEILING_RELAX_DB_PER_S * dt).min(self.max_db as f64) as f32;
-        let rail = m.rail as f64 / (m.samples as f64 * paths.max(1) as f64);
-        let rms = (0..paths.clamp(1, 2))
-            .map(|k| (m.power[k] / m.samples as f64).sqrt())
-            .fold(0.0, f64::max)
-            .max(1e-3);
-        let clipped = rail > Self::RAIL_SOME;
-        if clipped {
-            self.ceiling_db = (self.gain_db - Self::CEILING_MARGIN_DB).max(0.0);
-        }
-        let delta = if rail > Self::RAIL_MANY {
-            -10.0
-        } else if clipped {
-            -3.0
-        } else if rms > Self::HI {
-            -(20.0 * (rms / Self::TARGET).log10()).max(1.0)
-        } else if rms < Self::LO {
-            if self.t - self.last_up < Self::UP_EVERY_S {
-                return None;
-            }
-            let room = (self.ceiling_db - self.gain_db) as f64;
-            (20.0 * (Self::TARGET / rms).log10()).min(Self::UP_MAX_DB).min(room)
-        } else {
-            return None;
-        };
-        let next = (self.gain_db as f64 + delta).clamp(0.0, self.max_db as f64) as f32;
-        if (next - self.gain_db).abs() < 0.9 {
-            return None;
-        }
-        if next > self.gain_db {
-            self.last_up = self.t;
-        }
-        self.gain_db = next;
-        Some(next)
-    }
 }
 
 fn diversity_code(d: WifiDiversity) -> u8 {
@@ -229,38 +94,29 @@ impl WifiRadio {
         if s.gain_db != self.settings.gain_db {
             match s.gain_db {
                 Some(g) => self.bridge.set_gain(Some(g))?,
-                // The loop goes on from the gain in use.
-                None => self.agc.gain_db = self.bridge.config().gain_db.unwrap_or(AGC_START_DB),
+                // The loop goes on from the gain in use (its nearest own).
+                None => self.agc = GainLoop::new(self.bridge.config().gain_db.unwrap_or(AGC_START_DB)),
             }
         }
         self.settings = s.clone();
         Ok(())
     }
 
-    /// One look of the gain loop (called often; it waits for enough data
-    /// at the current gain itself).
+    /// One look of the gain loop (called often; it waits for a whole field
+    /// at one gain itself).
     pub fn gain_tick(&mut self) -> Result<(), String> {
         if self.settings.gain_db.is_some() {
             return Ok(());
         }
         let Some(st) = self.bridge.status() else { return Ok(()) };
-        if st.fs <= 0.0 {
+        self.agc.set_step_db(gain_step_db(st.gain_max));
+        let Some(look) = self.live.level.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return Ok(());
-        }
-        self.agc.max_db = if st.gain_max > 0.0 { st.gain_max as f32 } else { self.agc.max_db };
-        // Each look takes a fresh window, so new clipping is not diluted
-        // by a long quiet stretch before it.
-        let m = {
-            let mut lv = self.live.level.lock().unwrap_or_else(|e| e.into_inner());
-            if (lv.samples as f64) < GainLoop::WINDOW_S * st.fs {
-                return Ok(());
-            }
-            let m = lv.clone();
-            *lv = LevelMeter { gain_db: lv.gain_db, ..LevelMeter::default() };
-            m
         };
-        if let Some(g) = self.agc.step(&m, st.fs, st.paths.clamp(1, 2) as usize) {
-            self.bridge.set_gain(Some(g))?;
+        // A field at another gain: the first look, back from a manual gain,
+        // or banks from before the last change (asking again is harmless).
+        if !self.agc.is_at(look.gain_db) || self.agc.look(look.t, look.rms, look.rail) {
+            self.bridge.set_gain(Some(self.agc.gain_db()))?;
         }
         Ok(())
     }
@@ -299,7 +155,8 @@ impl WifiRadio {
             "antennas": self.settings.diversity.name(),
             "gain_db": self.settings.gain_db,
             "skew_samples": paths.map(|p| p.skew),
-            "samples": "after DC removal, before combining; 8-bit, scaled per antenna (wifi_scale events)",
+            "samples": "after DC removal, before combining; 8-bit, scaled per antenna (wifi_scale events); \
+                        the adapter's own gain is in wifi_gain events",
         })
     }
 
@@ -480,7 +337,7 @@ pub(super) fn open(
         exe,
         mhz: r.freq_mhz as f64,
         rate_msps: s.rate_msps,
-        // Never the chip's AGC (Wi-Fi's; see GainLoop): a fixed gain the
+        // Never the chip's AGC (Wi-Fi's; see wifi_gain): a fixed gain the
         // loop then moves.
         gain_db: Some(s.gain_db.unwrap_or(AGC_START_DB)),
     })?;
@@ -517,7 +374,7 @@ pub(super) fn open(
             settings: s.clone(),
             live,
             end_reported: false,
-            agc: GainLoop::new(s.gain_db.unwrap_or(AGC_START_DB), 49.0),
+            agc: GainLoop::new(s.gain_db.unwrap_or(AGC_START_DB)),
         },
         dsp,
     ))
@@ -546,11 +403,13 @@ struct Dc {
 }
 
 impl Dc {
-    fn run(&mut self, x: &mut [Complex32], fs: f64) {
+    /// `level`: of `x` as it is now. Returns the mean power of what is
+    /// left, dB re 1 ADC unit^2 (NaN: no samples).
+    fn run(&mut self, x: &mut [Complex32], fs: f64, level: &BankLevel) -> f32 {
         if x.is_empty() {
-            return;
+            return f32::NAN;
         }
-        let mean = x.iter().fold(Complex32::new(0.0, 0.0), |a, &z| a + z) / x.len() as f32;
+        let mean = level.mean;
         if self.primed {
             let alpha = ((x.len() as f64 / fs) / DC_TC_S).min(1.0) as f32;
             self.est += (mean - self.est) * alpha;
@@ -562,28 +421,20 @@ impl Dc {
         for z in x.iter_mut() {
             *z -= d;
         }
+        let left = level.var + (mean - d).norm_sqr() as f64;
+        (10.0 * left.max(1e-12).log10()) as f32
     }
 }
 
 
-fn power_db(x: &[Complex32]) -> f32 {
-    if x.is_empty() {
-        return f32::NAN;
-    }
-    let p = x.iter().map(|z| z.norm_sqr() as f64).sum::<f64>() / x.len() as f64;
-    (10.0 * p.max(1e-12).log10()) as f32
-}
-
-/// One stream run's state (a restart of the adapter's stream, a new rate,
-/// or a change of antennas starts over).
+/// One stream run's state on the front end's thread (a restart of the
+/// adapter's stream, a new rate, or a change of antennas starts over).
 struct Run {
     gen: u32,
     fs: f64,
     mode: WifiDiversity,
     next_seq: u64,
-    comb: TwoPath,
     dc: [Dc; 2],
-    shift: Shift,
 }
 
 impl Run {
@@ -593,9 +444,7 @@ impl Run {
             fs: bank.fs,
             mode,
             next_seq: bank.seq,
-            comb: TwoPath::new(bank.fs, TwoPathConfig::default()),
             dc: [Dc::default(), Dc::default()],
-            shift: Shift::default(),
         }
     }
 }
@@ -611,6 +460,8 @@ struct Recorder {
     qz: [rec::Quantizer; 2],
     /// Residual shift last stated in the recording.
     shift_hz: Option<f64>,
+    /// Adapter gain last stated in the recording.
+    gain_db: Option<f32>,
 }
 
 impl Recorder {
@@ -630,11 +481,11 @@ impl Recorder {
             return;
         };
         if !self.on {
-            // A new recording: each antenna's first block states its gain,
-            // and the first bank the shift.
+            // A new recording: each antenna's first block states its scale,
+            // and the first bank the shift and the adapter's gain.
             self.on = true;
-            self.qz.iter_mut().for_each(rec::Quantizer::reset);
             self.shift_hz = None;
+            self.gain_db = None;
         }
         let mut events = Vec::new();
         if self.shift_hz != Some(bank.shift_hz) {
@@ -648,6 +499,22 @@ impl Recorder {
                 EventKind::Other { kind: rec::SHIFT_EVENT.into(), fields },
             ));
             self.shift_hz = Some(bank.shift_hz);
+        }
+        if self.gain_db != Some(bank.gain_db) {
+            let mut fields = serde_json::Map::new();
+            // Two decimals: the header's f32 would print its rounding error.
+            let db = (bank.gain_db >= 0.0).then(|| (bank.gain_db as f64 * 100.0).round() / 100.0);
+            fields.insert("db".into(), serde_json::json!(db));
+            events.push(Event::new(
+                Some(0),
+                bank.host_ns,
+                None,
+                EventKind::Other { kind: rec::GAIN_EVENT.into(), fields },
+            ));
+            self.gain_db = Some(bank.gain_db);
+            // The level steps here: fit the 8 bits to it from this bank on,
+            // not after the scale's own settling time.
+            self.qz.iter_mut().for_each(rec::Quantizer::reset);
         }
         let mut blocks = Vec::with_capacity(2);
         for (k, x) in [a, b].into_iter().enumerate() {
@@ -675,9 +542,9 @@ impl Recorder {
         }
         if tx.try_send(RecMsg::Blocks(events, blocks)).is_err() {
             tap.dropped.fetch_add(1, Ordering::Relaxed);
-            // Its events went with it: state the gains and shift again.
-            self.qz.iter_mut().for_each(rec::Quantizer::reset);
+            // Its events went with it: state the gain, scales and shift again.
             self.shift_hz = None;
+            self.gain_db = None;
         }
     }
 }
@@ -689,27 +556,36 @@ struct BankMeta {
     host_ns: u64,
     shift_hz: f64,
     centre_hz: f64,
+    gain_db: f32,
 }
 
 impl BankMeta {
     fn of(b: &WsdrBank) -> BankMeta {
-        BankMeta { seq: b.seq, host_ns: b.host_ns, shift_hz: b.shift_hz, centre_hz: b.centre_hz }
+        BankMeta { seq: b.seq, host_ns: b.host_ns, shift_hz: b.shift_hz, centre_hz: b.centre_hz, gain_db: b.gain_db }
     }
+}
+
+/// One bank's antennas after the DC removal (B empty: one antenna). The
+/// combiner and the recording read the same copy.
+struct Pair {
+    a: Vec<Complex32>,
+    b: Vec<Complex32>,
 }
 
 /// What the front end hands the recording thread, in stream order.
 enum RecIn {
     /// `skip` banks of `n` samples left out first (stream gaps, restarts,
     /// or banks this queue had no room for), then this bank's antennas.
-    Bank { meta: BankMeta, skip: u64, a: Vec<Complex32>, b: Vec<Complex32> },
+    Bank { meta: BankMeta, skip: u64, pair: Arc<Pair> },
     /// The recording ended (the next bank starts a new one).
     Off,
 }
 
-/// Banks in flight to the recording thread (about 0.1 s at 40 MS/s). Full:
-/// the bank is left out of the recording (a gap in the file), the live
-/// picture never waits for the recording.
-const REC_QUEUE: usize = 64;
+/// Banks in flight to the recording thread (8192 samples each, so about
+/// 0.1 s at 40 MS/s, 64 MB when full). Full: the bank is left out of the
+/// recording (a gap in the file), the live picture never waits for the
+/// recording.
+const REC_QUEUE: usize = 512;
 
 /// The recording's packing (8 bits per I and Q, both antennas: 80 M values
 /// a second at 40 MS/s) on its own thread: on the front end's thread it
@@ -719,11 +595,11 @@ fn rec_loop(rx: crossbeam_channel::Receiver<RecIn>, tap: Arc<RecTap>) {
     let mut rec = Recorder::default();
     while let Ok(m) = rx.recv() {
         match m {
-            RecIn::Bank { meta, skip, a, b } => {
+            RecIn::Bank { meta, skip, pair } => {
                 if skip > 0 {
-                    rec.skip(skip, a.len() as u64);
+                    rec.skip(skip, pair.a.len() as u64);
                 }
-                rec.bank(&tap, &meta, &a, &b);
+                rec.bank(&tap, &meta, &pair.a, &pair.b);
             }
             RecIn::Off => rec.on = false,
         }
@@ -758,7 +634,7 @@ impl RecFeed {
         }
     }
 
-    fn bank(&mut self, tap: &RecTap, bank: &WsdrBank, a: &[Complex32], b: &[Complex32]) {
+    fn bank(&mut self, tap: &RecTap, bank: &WsdrBank, pair: &Arc<Pair>) {
         let Some(tx) = &self.tx else { return };
         let open = tap.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         if !open {
@@ -770,7 +646,7 @@ impl RecFeed {
             return;
         }
         self.open = true;
-        let m = RecIn::Bank { meta: BankMeta::of(bank), skip: self.skip, a: a.to_vec(), b: b.to_vec() };
+        let m = RecIn::Bank { meta: BankMeta::of(bank), skip: self.skip, pair: Arc::clone(pair) };
         match tx.try_send(m) {
             Ok(()) => self.skip = 0,
             Err(_) => {
@@ -790,7 +666,21 @@ impl Drop for RecFeed {
     }
 }
 
-/// What the front-end thread hands the DSP thread, in stream order.
+/// What the front end hands the combiner's thread, in stream order.
+enum Mid {
+    /// As [`Front::Start`], and the antennas to use from here on.
+    Start { fs: f64, rebuild: bool, mode: WifiDiversity },
+    /// Samples lost on the way (both antennas).
+    Gap(u64),
+    Bank { pair: Arc<Pair>, shift_hz: f64, host_ns: u64 },
+}
+
+/// Banks in flight to the combiner's thread (about 6 ms at 40 MS/s). Small:
+/// a queue that fills when a thread falls behind is delay on the screen,
+/// and the queues on either side already absorb a stall.
+const MID_QUEUE: usize = 32;
+
+/// What the combiner's thread hands the DSP thread, in stream order.
 enum Front {
     /// A new stream run: `rebuild` for a new rate (a new RxDsp), else the
     /// DSP's tracking is reset (new run of the adapter, other antennas).
@@ -807,22 +697,37 @@ enum Front {
 /// growing delay.
 const FRONT_QUEUE: usize = 96;
 
-/// The DSP half (the heavier one) on this thread; the front end (unpack,
-/// DC, combine, shift) on its own, so 40 MS/s fits in real time: measured
-/// 0.80 s of DSP per second of signal at 40 MS/s, against 1.11 s for both
-/// halves on one thread.
+/// The DSP (the heaviest part) on this thread, the front end on two more:
+/// unpack, level, DC and the recording's feed (`front_loop`), then combine
+/// and shift (`mix_loop`). As one thread, the front end came so close to a
+/// full core at 40 MS/s that a lower CPU clock with a recording on top made
+/// it lose samples (black lines on screen).
 fn dsp_loop(c: WifiDspCtx, base: RxDspConfig) {
     let (tx, rx) = crossbeam_channel::bounded::<Front>(FRONT_QUEUE);
+    let (mid_tx, mid_rx) = crossbeam_channel::bounded::<Mid>(MID_QUEUE);
+    let mix = {
+        let live = Arc::clone(&c.live);
+        std::thread::Builder::new().name("openvrx-wifi-mix".into()).spawn(move || mix_loop(mid_rx, live, tx))
+    };
+    let mix = match mix {
+        Ok(t) => t,
+        Err(e) => {
+            log::error!("Wi-Fi combiner thread: {e}");
+            return;
+        }
+    };
     let front = {
         let (banks, live, stop, tap) = (c.banks.clone(), Arc::clone(&c.live), Arc::clone(&c.stop), Arc::clone(&c.tap));
         std::thread::Builder::new()
             .name("openvrx-wifi-front".into())
-            .spawn(move || front_loop(banks, live, stop, tap, tx))
+            .spawn(move || front_loop(banks, live, stop, tap, mid_tx))
     };
     let front = match front {
         Ok(t) => t,
         Err(e) => {
+            // Its end of the queue went with it, so the combiner ends too.
             log::error!("Wi-Fi front-end thread: {e}");
+            let _ = mix.join();
             return;
         }
     };
@@ -880,25 +785,24 @@ fn dsp_loop(c: WifiDspCtx, base: RxDspConfig) {
             }
         }
     }
-    // A front end blocked on the queue sees it closed and ends.
+    // A thread blocked on a queue sees it closed and ends, back to front.
     drop(rx);
+    let _ = mix.join();
     let _ = front.join();
     if let Some(d) = dsp.as_ref() {
         *c.shared.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(d.stats());
     }
 }
 
-/// Banks -> one complex stream per bank (see `dsp_loop`).
+/// Banks -> both antennas' samples without their DC (see `dsp_loop`).
 fn front_loop(
     banks: crossbeam_channel::Receiver<WsdrBank>,
     live: Arc<WifiLive>,
     stop: Arc<AtomicBool>,
     tap: Arc<RecTap>,
-    tx: crossbeam_channel::Sender<Front>,
+    tx: crossbeam_channel::Sender<Mid>,
 ) {
     let mut run: Option<Run> = None;
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    let mut last_stats = 0u64;
     let mut rec = RecFeed::new(Arc::clone(&tap));
     while !stop.load(Ordering::Relaxed) {
         let bank = match banks.recv_timeout(Duration::from_millis(100)) {
@@ -909,8 +813,10 @@ fn front_loop(
         if bank.fs <= 0.0 || bank.flags & openvrx_hw::wsdr::FLAG_GAPPED != 0 {
             continue;
         }
+        let (mut a, mut b) = (Vec::new(), Vec::new());
         unpack_bank(&bank.data, bank.flags, &mut a, &mut b);
-        live.level.lock().unwrap_or_else(|e| e.into_inner()).add(bank.gain_db, &a, &b);
+        let levels = [BankLevel::of(&a), BankLevel::of(&b)];
+        live.level.lock().unwrap_or_else(|e| e.into_inner()).add(bank.gain_db, bank.fs, a.len(), &levels);
         let mut mode = diversity_of(live.diversity.load(Ordering::Relaxed));
         if b.is_empty() && mode != WifiDiversity::PathA {
             mode = WifiDiversity::PathA;
@@ -926,7 +832,7 @@ fn front_loop(
                 rec.skip(1);
             }
             run = Some(Run::new(&bank, mode));
-            if tx.send(Front::Start { fs: bank.fs, rebuild }).is_err() {
+            if tx.send(Mid::Start { fs: bank.fs, rebuild, mode }).is_err() {
                 return;
             }
         }
@@ -935,40 +841,79 @@ fn front_loop(
         // Banks the bridge or the reader dropped: a gap on both antennas.
         if bank.seq > r.next_seq {
             let lost = bank.seq - r.next_seq;
-            r.comb.gap();
             rec.skip(lost);
-            if tx.send(Front::Gap(lost * n)).is_err() {
+            if tx.send(Mid::Gap(lost * n)).is_err() {
                 return;
             }
         }
         r.next_seq = bank.seq + 1;
 
-        r.dc[0].run(&mut a, r.fs);
-        if !b.is_empty() {
-            r.dc[1].run(&mut b, r.fs);
+        let path_db = [r.dc[0].run(&mut a, r.fs, &levels[0]), r.dc[1].run(&mut b, r.fs, &levels[1])];
+        *live.path_db.lock().unwrap_or_else(|e| e.into_inner()) = path_db;
+        let pair = Arc::new(Pair { a, b });
+        rec.bank(&tap, &bank, &pair);
+        if bank.gain_db >= 0.0 {
+            *live.gain_db.lock().unwrap_or_else(|e| e.into_inner()) = bank.gain_db;
         }
-        rec.bank(&tap, &bank, &a, &b);
-        *live.path_db.lock().unwrap_or_else(|e| e.into_inner()) = [power_db(&a), power_db(&b)];
-        *live.gain_db.lock().unwrap_or_else(|e| e.into_inner()) = bank.gain_db;
+        if tx.send(Mid::Bank { pair, shift_hz: bank.shift_hz, host_ns: bank.host_ns }).is_err() {
+            return;
+        }
+    }
+}
 
-        let mut iq = match mode {
-            WifiDiversity::Combine => {
-                let mut out = Vec::with_capacity(a.len());
-                r.comb.set_channel_hz(bank.shift_hz);
-                r.comb.process(&a, &b, &mut out);
-                out
+/// Both antennas -> one complex stream at the channel (see `dsp_loop`).
+/// Ends when the front end does, or when the DSP thread stops listening.
+fn mix_loop(
+    rx: crossbeam_channel::Receiver<Mid>,
+    live: Arc<WifiLive>,
+    tx: crossbeam_channel::Sender<Front>,
+) {
+    /// The combiner's half of a stream run (`Run` has the front end's).
+    struct Mix {
+        fs: f64,
+        mode: WifiDiversity,
+        comb: TwoPath,
+        shift: Shift,
+    }
+    let mut mix: Option<Mix> = None;
+    let mut last_stats = 0u64;
+    for m in rx.iter() {
+        let out = match (m, mix.as_mut()) {
+            (Mid::Start { fs, rebuild, mode }, _) => {
+                let comb = TwoPath::new(fs, TwoPathConfig::default());
+                mix = Some(Mix { fs, mode, comb, shift: Shift::default() });
+                Front::Start { fs, rebuild }
             }
-            WifiDiversity::PathA => std::mem::take(&mut a),
-            WifiDiversity::PathB => std::mem::take(&mut b),
+            // Never: a run starts with `Start`.
+            (_, None) => continue,
+            (Mid::Gap(n), Some(x)) => {
+                x.comb.gap();
+                Front::Gap(n)
+            }
+            (Mid::Bank { pair, shift_hz, host_ns }, Some(x)) => {
+                // One antenna alone goes on as it is, and is copied only
+                // while the recording still reads it.
+                let mut iq = match x.mode {
+                    WifiDiversity::Combine => {
+                        let mut out = Vec::with_capacity(pair.a.len());
+                        x.comb.set_channel_hz(shift_hz);
+                        x.comb.process(&pair.a, &pair.b, &mut out);
+                        out
+                    }
+                    WifiDiversity::PathA => Arc::try_unwrap(pair).map_or_else(|p| p.a.clone(), |p| p.a),
+                    WifiDiversity::PathB => Arc::try_unwrap(pair).map_or_else(|p| p.b.clone(), |p| p.b),
+                };
+                x.shift.run(&mut iq, shift_hz, x.fs);
+                let now = now_ns();
+                if now - last_stats >= STATUS_NS {
+                    *live.paths.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (x.mode == WifiDiversity::Combine).then(|| x.comb.stats());
+                    last_stats = now;
+                }
+                Front::Samples { iq, host_ns }
+            }
         };
-        r.shift.run(&mut iq, bank.shift_hz, r.fs);
-        let now = now_ns();
-        if now - last_stats >= STATUS_NS {
-            *live.paths.lock().unwrap_or_else(|e| e.into_inner()) =
-                (mode == WifiDiversity::Combine).then(|| r.comb.stats());
-            last_stats = now;
-        }
-        if tx.send(Front::Samples { iq, host_ns: bank.host_ns }).is_err() {
+        if tx.send(out).is_err() {
             return;
         }
     }
@@ -1103,7 +1048,12 @@ mod tests {
                 fs,
                 centre_hz: 5_800e6 - shift,
                 shift_hz: shift,
-                gain_db: -1.0,
+                // A gain change half way, with one mixed bank.
+                gain_db: match seq.cmp(&(banks / 2)) {
+                    std::cmp::Ordering::Less => 30.4,
+                    std::cmp::Ordering::Equal => -1.0,
+                    std::cmp::Ordering::Greater => 26.6,
+                },
                 flags: openvrx_hw::wsdr::FLAG_TWO_PATHS,
                 bridge_dropped: 0,
                 host_ns: now_ns(),
@@ -1162,7 +1112,6 @@ mod tests {
         let wb: Vec<(i16, i16)> = (0..n).map(|_| (r(), r())).collect();
         let data = openvrx_hw::wsdr::pack_words(&words, &wb);
         let flags = openvrx_hw::wsdr::FLAG_TWO_PATHS;
-        let (mut a, mut b) = (Vec::new(), Vec::new());
         let mut lv = LevelMeter::default();
         let mut dc = [Dc::default(), Dc::default()];
         let mut comb = TwoPath::new(fs, TwoPathConfig::default());
@@ -1175,26 +1124,31 @@ mod tests {
                 t[k] += c.elapsed().as_secs_f64();
                 c = std::time::Instant::now();
             };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
             unpack_bank(&data, flags, &mut a, &mut b);
             lap(0, &mut t);
-            lv.add(30.0, &a, &b);
+            let levels = [BankLevel::of(&a), BankLevel::of(&b)];
+            lv.add(30.0, fs, a.len(), &levels);
             lap(1, &mut t);
-            dc[0].run(&mut a, fs);
-            dc[1].run(&mut b, fs);
+            dc[0].run(&mut a, fs, &levels[0]);
+            dc[1].run(&mut b, fs, &levels[1]);
             lap(2, &mut t);
-            let _copy = (a.to_vec(), b.to_vec());
+            let pair = Arc::new(Pair { a, b });
+            let _rec = Arc::clone(&pair);
             lap(3, &mut t);
-            comb.process(&a, &b, &mut out);
+            comb.process(&pair.a, &pair.b, &mut out);
             lap(4, &mut t);
             shift.run(&mut out, 0.25 * fs, fs);
             lap(5, &mut t);
         }
         let secs = (banks * n) as f64 / fs;
-        let names = ["unpack", "level meter", "DC", "rec copy", "combine", "shift"];
+        let names = ["unpack", "level", "DC", "share", "combine", "shift"];
         for (k, name) in names.iter().enumerate() {
             eprintln!("{name:12} {:.3} s/s", t[k] / secs);
         }
-        eprintln!("{:12} {:.3} s/s", "total", t.iter().sum::<f64>() / secs);
+        // Each on its own thread.
+        eprintln!("{:12} {:.3} s/s", "front_loop", t[..4].iter().sum::<f64>() / secs);
+        eprintln!("{:12} {:.3} s/s", "mix_loop", t[4..].iter().sum::<f64>() / secs);
     }
 
     /// What the recorder gets while recording: both antennas of every bank
@@ -1213,13 +1167,15 @@ mod tests {
         let mut next = None;
         let mut gains = [None, None];
         let mut shift = None;
-        for m in &msgs {
+        let mut adapter_gain = Vec::new();
+        for (n, m) in msgs.iter().enumerate() {
             let RecMsg::Blocks(events, blocks) = m else { panic!("not a block pair") };
             for e in events {
                 let EventKind::Other { kind, fields } = &e.kind else { panic!() };
                 match kind.as_str() {
                     rec::SCALE_EVENT => gains[e.rx.unwrap() as usize] = fields["gain"].as_f64(),
                     rec::SHIFT_EVENT => shift = fields["hz"].as_f64(),
+                    rec::GAIN_EVENT => adapter_gain.push((n, fields["db"].as_f64())),
                     k => panic!("event {k}"),
                 }
             }
@@ -1234,6 +1190,9 @@ mod tests {
             next = Some(blocks[0].first_byte + blocks[0].data.len() as u64);
             assert!(gains.iter().all(Option::is_some), "a block before its gain");
         }
+        // The adapter's gain, stated with the first bank at each.
+        let half = msgs.len() / 2;
+        assert_eq!(adapter_gain, [(0, Some(30.4)), (half, None), (half + 1, Some(26.6))]);
         // Antenna A (amplitude 600 of 2048, so 150 units): about 32 steps of 127.
         let RecMsg::Blocks(_, blocks) = &msgs[100] else { panic!() };
         let mut back = Vec::new();
@@ -1260,77 +1219,60 @@ mod tests {
         assert!(comb.nco_shift_hz.abs() < 600e3, "AFC shift {}", comb.nco_shift_hz);
     }
 
-    /// A meter's worth of an FM carrier of amplitude `amp` (10-bit units)
-    /// on both antennas, captured at `gain`.
-    fn meter_at(gain: f32, amp: f32, n: usize) -> LevelMeter {
-        let x: Vec<Complex32> = (0..n)
-            .map(|k| {
-                let z = Complex32::from_polar(amp, k as f32 * 0.9);
-                // The ADC's rails.
-                Complex32::new(z.re.clamp(-512.0, 511.0), z.im.clamp(-512.0, 511.0))
-            })
-            .collect();
-        let mut m = LevelMeter::default();
-        m.add(gain, &x, &x);
-        m
-    }
-
+    /// The loop, the meter and the commands together, on a running bridge
+    /// (OPENVRX_GAIN_BRIDGE: a stand-in program with the bridge's options,
+    /// frames and commands). The gain settles with the level in the band, a
+    /// manual gain stops the loop, and ticking AGC again resumes it.
+    /// `cargo test -p openvrx gain_on_a_bridge -- --ignored --nocapture`
     #[test]
-    fn gain_loop_backs_off_clipping_and_lifts_weak_signals() {
-        let fs = 20e6;
-        let n = (0.05 * fs) as usize;
-        // Overload (as at 30 cm): a big step down at once.
-        let mut g = GainLoop::new(30.0, 49.0);
-        assert_eq!(g.step(&meter_at(30.0, 700.0, n), fs, 2), Some(20.0));
-        // Banks still at the old gain change nothing.
-        assert_eq!(g.step(&meter_at(30.0, 700.0, n), fs, 2), None);
-        // Too little data at the new gain: wait.
-        assert_eq!(g.step(&meter_at(20.0, 700.0, 1000), fs, 2), None);
-        // In the band: keep.
-        assert_eq!(g.step(&meter_at(20.0, 200.0, n), fs, 2), None);
-        // Loud but not clipping: down to the target.
-        let down = g.step(&meter_at(20.0, 400.0, n), fs, 2).unwrap();
-        assert!((down - 12.0).abs() < 0.1, "{down}");
-        // Weak (far away): up, at most 3 dB a step, never past the maximum.
-        let mut far = GainLoop::new(47.0, 49.0);
-        assert_eq!(far.step(&meter_at(47.0, 3.0, n), fs, 2), Some(49.0));
-        assert_eq!(far.step(&meter_at(49.0, 3.0, n), fs, 2), None);
-        let mut weak = GainLoop::new(30.0, 49.0);
-        assert_eq!(weak.step(&meter_at(30.0, 20.0, n), fs, 2), Some(33.0));
-        // Not again before UP_EVERY_S of signal.
-        assert_eq!(weak.step(&meter_at(33.0, 28.0, n), fs, 2), None);
-    }
-
-    /// The walk of 2026-12-02 evening: weak by RMS at 40 dB, the odd peak at
-    /// the rails from 43 dB. The loop used to cycle 37..49 dB several times
-    /// a second; it must settle under the clipping gain and stay there.
-    #[test]
-    fn gain_loop_settles_when_peaks_clip_below_the_rms_target() {
-        let fs = 20e6;
-        let n = (0.05 * fs) as u64;
-        let meter = |g: f32| {
-            let rms = 70.0 * 10f64.powf((g as f64 - 40.0) / 20.0);
-            let rail_share = if g > 43.0 { 0.004 } else { 0.0 };
-            LevelMeter {
-                gain_db: g,
-                samples: n,
-                rail: (rail_share * 2.0 * n as f64) as u64,
-                power: [rms * rms * n as f64; 2],
-            }
+    #[ignore]
+    fn gain_on_a_bridge() {
+        let mut s = WifiSettings {
+            rate_msps: 20,
+            bridge: Some(std::env::var_os("OPENVRX_GAIN_BRIDGE").expect("OPENVRX_GAIN_BRIDGE").into()),
+            ..WifiSettings::default()
         };
-        let mut g = GainLoop::new(30.0, 49.4);
-        let mut changes = Vec::new();
-        for k in 0..400 {
-            // 20 s at one look per 50 ms.
-            let at = g.gain_db;
-            if let Some(next) = g.step(&meter(at), fs, 2) {
-                changes.push((k, next));
+        let r = ReceiverSettings::default();
+        let (mut w, dsp) = open(&s, &r, RxDspConfig::default(), Arc::default(), Arc::default()).unwrap();
+        // Ticks for `secs`; the gains the banks came with, repeats left out.
+        let run = |w: &mut WifiRadio, secs: f64| {
+            let (t0, mut seen) = (std::time::Instant::now(), Vec::new());
+            while t0.elapsed().as_secs_f64() < secs {
+                w.gain_tick().unwrap();
+                let g = *w.live.gain_db.lock().unwrap();
+                if g >= 0.0 && seen.last() != Some(&g) {
+                    seen.push(g);
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-        }
-        let late: Vec<_> = changes.iter().filter(|(k, _)| *k >= 40).collect();
-        // The ceiling relaxes 0.5 dB/s, so a retry about every 10 s at most.
-        assert!(late.len() <= 6, "still hunting: {changes:?}");
-        assert!(g.gain_db <= 43.0, "ended at {} dB", g.gain_db);
+            seen
+        };
+        let level = |w: &WifiRadio| {
+            std::thread::sleep(Duration::from_millis(100));
+            w.live.level.lock().unwrap().take().expect("a field at one gain")
+        };
+        let auto = run(&mut w, 5.0);
+        let l = level(&w);
+        eprintln!("auto: gains {auto:.1?} dB, ends at {l:.4?}");
+        assert!(!auto.is_empty() && auto.len() <= 6, "{auto:?}");
+        assert!(w.agc.is_at(l.gain_db));
+        let mut held = w.agc.clone();
+        assert!(!held.look(l.t, l.rms, l.rail), "not settled");
+
+        s.gain_db = Some(20.0);
+        w.apply(&s).unwrap();
+        let manual = run(&mut w, 1.5);
+        eprintln!("manual 20 dB: gains {manual:.1?} dB");
+        assert!((manual.last().unwrap() - 20.0).abs() < 0.5 && manual.len() <= 2, "{manual:?}");
+
+        s.gain_db = None;
+        w.apply(&s).unwrap();
+        let again = run(&mut w, 3.0);
+        let l = level(&w);
+        eprintln!("auto again: gains {again:.1?} dB, ends at {l:.4?}");
+        assert!(w.agc.is_at(l.gain_db) && again.len() <= 6, "{again:?}");
+        assert!(!w.agc.clone().look(l.t, l.rms, l.rail), "not settled");
+        dsp.stop.store(true, Ordering::Relaxed);
     }
 
     #[test]
@@ -1346,7 +1288,9 @@ mod tests {
             .collect();
         let mut x = tone.clone();
         let mut dc = Dc::default();
-        dc.run(&mut x, fs);
+        let level = BankLevel::of(&x);
+        let left = dc.run(&mut x, fs, &level);
+        assert!((left - 40.0).abs() < 0.05, "{left} dB left of a tone of 100");
         let mut sh = Shift::default();
         sh.run(&mut x, 2e6, fs);
         // After the shift the tone is a constant phasor of magnitude 100.

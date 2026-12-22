@@ -98,9 +98,9 @@ pub struct Args {
     /// mode it must match the C5's saved `clk`.
     #[arg(long, value_parser = parse_divider)]
     pub clk: Option<u8>,
-    /// Channel frequency in MHz. With the C5 console it tunes the C5; in
-    /// FX2-only mode it only labels the OSD and recordings with the channel
-    /// the C5 saved (the app cannot read it).
+    /// Channel frequency in MHz. Tunes the Wi-Fi adapter, or the C5 when its
+    /// console is connected. In FX2-only mode it only labels the OSD and
+    /// recordings with the channel the C5 saved (the app cannot read it).
     #[arg(long, value_name = "MHZ", value_parser = clap::value_parser!(u32).range(5000..=6100))]
     pub mhz: Option<u32>,
     /// Filter plugin library (openvrx-filter ABI): selects the `plugin`
