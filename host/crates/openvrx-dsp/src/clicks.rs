@@ -153,6 +153,10 @@ impl ClickRepair {
                 }
             }
             self.scan_next = self.scan_next.max(to);
+        } else {
+            // Nothing to scan: move on all the same, or the trim below never
+            // lets go of a sample.
+            self.scan_next = self.scan_next.max(n_abs - (h + 3));
         }
         let final_end = n_abs - (2 * h + 3);
         let (a, b) = (
@@ -275,6 +279,16 @@ mod tests {
         (0..n)
             .map(|k| 0.9 * ((k as f32) * 0.07).sin() + 0.5 * ((k as f32) * 0.31).sin() - 0.2)
             .collect()
+    }
+
+    #[test]
+    fn switched_off_it_passes_the_signal_and_keeps_no_history() {
+        let d = video(200_000);
+        let cfg = ClickConfig { enabled: false, ..ClickConfig::default() };
+        let mut cr = ClickRepair::new(&cfg, false);
+        let (o, _) = run(&mut cr, &d, &vec![1.0; d.len()], 1000);
+        assert!(o.windows(1000).any(|w| w == &d[5000..6000]), "the signal comes out as it went in");
+        assert!(cr.d.len() < 2000, "{} samples held", cr.d.len());
     }
 
     #[test]
