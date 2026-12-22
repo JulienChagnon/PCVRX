@@ -41,6 +41,11 @@ static void save()
   p.end();
 }
 
+static const uint32_t REJOIN_DOWN_MS = 30000;   // no link this long after a join: join again
+static const uint32_t REJOIN_WEAK_MS = 300000;  // on a weak access point: look for a better one this often
+static const int WEAK_DBM = -75;
+static uint32_t join_ms = 0;  // when the last join started, or when the link was last seen up
+
 static void wifi_start()
 {
   if (ssid.length() == 0) return;
@@ -48,7 +53,13 @@ static void wifi_start()
   WiFi.setHostname(HOST);
   WiFi.setSleep(false);         // answers at once instead of on the next beacon
   WiFi.setAutoReconnect(true);
+  // The library's default (WIFI_FAST_SCAN) joins the first access point found
+  // with this name, on a mesh often a far one, and stays there. Scan them all
+  // and take the strongest.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(ssid.c_str(), pass.c_str());
+  join_ms = millis();
   wifi_on = true;
   if (!server_on) {
     server.begin();
@@ -76,10 +87,36 @@ void net_begin()
   wifi_start();
 }
 
+// Joins again when the link has been down for a while (the library's own
+// reconnect can give up), or when it is weak. A weak link is left alone while a
+// client is connected: a rejoin would cut a run.
+static void wifi_care(bool up)
+{
+  static uint32_t weak_ms = 0;
+  if (!wifi_on) return;
+  const uint32_t now = millis();
+  bool again;
+  if (up) {
+    join_ms = now;
+    const bool busy = client && client.connected();
+    if (now - weak_ms < REJOIN_WEAK_MS) return;
+    weak_ms = now;
+    again = !busy && WiFi.RSSI() < WEAK_DBM;
+  } else {
+    again = now - join_ms > REJOIN_DOWN_MS;
+  }
+  if (!again) return;
+  OUT.println("EVT wifi rejoin");
+  WiFi.disconnect();
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  join_ms = now;
+}
+
 void net_poll(void (*handle)(String))
 {
   static bool was_up = false;
   const bool up = wifi_on && WiFi.status() == WL_CONNECTED;
+  wifi_care(up);
   if (up && !was_up) {
     OUT.printf("EVT wifi connected ip=%s host=%s.local port=%u\n", WiFi.localIP().toString().c_str(), HOST,
                PORT);
@@ -122,7 +159,8 @@ static void status(const char *cmd)
   const char *st = !wifi_on ? "off" : WiFi.status() == WL_CONNECTED ? "connected" : "connecting";
   OUT.printf("OK %s ssid=%s status=%s", cmd, ssid.length() ? ssid.c_str() : "-", st);
   if (wifi_on && WiFi.status() == WL_CONNECTED)
-    OUT.printf(" ip=%s rssi=%d host=%s.local port=%u", WiFi.localIP().toString().c_str(), WiFi.RSSI(), HOST, PORT);
+    OUT.printf(" ip=%s rssi=%d host=%s.local port=%u ap=%s ch=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+               HOST, PORT, WiFi.BSSIDstr().c_str(), (int)WiFi.channel());
   OUT.println();
 }
 

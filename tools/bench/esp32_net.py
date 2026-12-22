@@ -7,13 +7,17 @@
 mDNS on the bench host drops out now and then (the name answers, then times out minutes later), while
 the ESP32 stays on Wi-Fi. Order: the URL as given; the last address that worked (cached in
 ~/.cache/openvrx/esp32-url); every IPv4 neighbour in the ARP table that answers "get" with "OK get"
-on the console port, Espressif MAC prefixes first (BENCH-23). A found address is cached for next
-time. Only TCP connects are used: opening the ESP32's USB port would reset it.
+on the console port, Espressif MAC prefixes first; then the same once more after sending
+an empty UDP datagram to every address of the LAN, which fills the ARP table (the router may have
+given the ESP32 a new address). A found address is cached for next time. Only the network is used:
+opening the ESP32's USB port would reset it.
 """
+import ipaddress
 import os
 import re
 import socket
 import subprocess
+import time
 from urllib.parse import urlparse
 
 CACHE = os.path.expanduser("~/.cache/openvrx/esp32-url")
@@ -132,6 +136,28 @@ def _neighbours():
     return _parse_neighbours(p.stdout)
 
 
+def _espressif_first(nbrs):
+    return [n for n in nbrs if _is_espressif(n[1])] + [n for n in nbrs if not _is_espressif(n[1])]
+
+
+def _lan_hosts(ips):
+    """Every host address of the private /24s that the given IPv4 addresses are in."""
+    nets = {ipaddress.ip_network(f"{ip}/24", strict=False) for ip in ips}
+    return [str(h) for n in sorted(nets) if n.is_private for h in n.hosts()]
+
+
+def _wake_lan(ips, wait=1.5):
+    """One empty UDP datagram (discard port) to every address of the LANs in `ips`: the kernel has to
+    ask for each one's MAC first, so whoever is there lands in the ARP table."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for h in _lan_hosts(ips):
+            try:
+                s.sendto(b"", (h, 9))
+            except OSError:
+                pass
+    time.sleep(wait)
+
+
 def resolve(url, verbose=True):
     u = urlparse(url)
     if u.scheme != "socket" or not u.hostname:
@@ -157,22 +183,26 @@ def resolve(url, verbose=True):
     # BENCH-23: probe the Espressif MAC prefixes first. The OUI list is not exhaustive (the IEEE
     # registry grows), so a neighbour whose MAC is not listed is still probed after these; the list
     # only sets the probe order, it never excludes a neighbour.
-    cands += [(ip, mac) for ip, mac in nbrs if _is_espressif(mac)]
-    cands += [(ip, mac) for ip, mac in nbrs if not _is_espressif(mac)]
-    for host, mac in cands:
-        if host in tried:
-            continue
-        tried.add(host)
-        if _is_console(host, port, timeout=0.5):
-            found = f"socket://{host}:{port}"
-            _cache(found)
-            if verbose:
-                if mac is None:
-                    note = "MAC unknown"
-                elif _is_espressif(mac):
-                    note = f"MAC {mac}, Espressif"
-                else:
-                    note = f"MAC {mac}, not Espressif"
-                print(f"ESP32: {u.hostname} not reachable, using {found} ({note})")
-            return found
+    cands += _espressif_first(nbrs)
+    known = [ip for ip, _ in cands]
+    for again in (False, True):
+        if again:  # the ARP table only lists hosts this PC talked to lately: fill it, then look again
+            _wake_lan(known)
+            cands = _espressif_first(_neighbours())
+        for host, mac in cands:
+            if host in tried:
+                continue
+            tried.add(host)
+            if _is_console(host, port, timeout=0.5):
+                found = f"socket://{host}:{port}"
+                _cache(found)
+                if verbose:
+                    if mac is None:
+                        note = "MAC unknown"
+                    elif _is_espressif(mac):
+                        note = f"MAC {mac}, Espressif"
+                    else:
+                        note = f"MAC {mac}, not Espressif"
+                    print(f"ESP32: {u.hostname} not reachable, using {found} ({note})")
+                return found
     return url

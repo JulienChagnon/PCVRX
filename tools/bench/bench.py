@@ -44,7 +44,7 @@ Example (manual attenuator, 40 + 30 dB fixed, 25 mW VTX):
       --steps 0:31:2 --lanes 4x4top --clk 9 --mhz 5880 --gains 56
 
 Example (ESP32 attenuator and test card, standalone VTX):
-  python3 tools/bench/bench.py --fixed-db 70 --vtx-dbm 14 --att esp32:/dev/ttyUSB0 \\
+  python3 tools/bench/bench.py --fixed-db 70 --vtx-dbm 14 --att esp32:socket://openvrx-bench.local:2323 \\
       --pattern card --steps 0:31:2 --lanes 4x4top --clk 9 --mhz 5880 --gains 56
 
 Every argument is listed by --help. Needs pyserial only for esp32/c5 control.

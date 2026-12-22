@@ -47,8 +47,9 @@ class FakeSubprocess:
         return types.SimpleNamespace(stdout=self.text)
 
 
-def run_resolve(answering, cached=None):
-    """Resolve URL with the fakes in place; return (result, probe_order, printed, tmp)."""
+def run_resolve(answering, cached=None, after_wake=None):
+    """Resolve URL with the fakes in place; return (result, probe_order, printed, tmp).
+    after_wake: the ARP table once the LAN has been woken (default: unchanged)."""
     tmp = tempfile.mkdtemp(prefix="esp32net-")
     cache_path = os.path.join(tmp, "esp32-url")
     if cached is not None:
@@ -62,7 +63,13 @@ def run_resolve(answering, cached=None):
         order.append(host)
         return host in answering
 
+    def fake_wake(ips, wait=1.5):
+        order.append("wake")
+        if after_wake is not None:
+            esp32_net.subprocess = FakeSubprocess(after_wake)
+
     esp32_net._is_console = fake_console
+    esp32_net._wake_lan = fake_wake
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         result = esp32_net.resolve(URL)
@@ -136,6 +143,32 @@ def case_cache_first():
     return None
 
 
+def case_new_address():
+    result, order, out, tmp = run_resolve(
+        {"192.168.68.102"}, after_wake=CANNED + "192.168.68.102 dev wlan0 lladdr 7c:9e:bd:01:02:03 REACHABLE\n")
+    shutil.rmtree(tmp, ignore_errors=True)
+    if result != "socket://192.168.68.102:2323":
+        return f"expected the address that showed up after waking the LAN, got {result}"
+    if order[-2:] != ["wake", "192.168.68.102"] or len(order) != len(set(order)):
+        return f"should wake once, then probe only the new address: {order}"
+    return None
+
+
+def case_absent():
+    result, order, out, tmp = run_resolve(set())
+    shutil.rmtree(tmp, ignore_errors=True)
+    if result != URL or order.count("wake") != 1:
+        return f"an absent ESP32 should give the URL back after one wake: {result} {order}"
+    return None
+
+
+def case_lan_hosts():
+    got = esp32_net._lan_hosts(["192.168.68.9", "192.168.68.200", "8.8.8.8"])
+    if len(got) != 254 or got[0] != "192.168.68.1" or got[-1] != "192.168.68.254":
+        return f"one private /24 expected, got {len(got)} addresses"
+    return None
+
+
 def main():
     cases = [
         ("parse ip neigh output", case_parser),
@@ -144,6 +177,9 @@ def main():
         ("fallback keeps other neighbours", case_fallback),
         ("neighbour without lladdr", case_mac_unknown),
         ("cached address probed first", case_cache_first),
+        ("new address found by waking the LAN", case_new_address),
+        ("absent ESP32 gives the URL back", case_absent),
+        ("only private LANs are woken", case_lan_hosts),
     ]
     ok = True
     for name, fn in cases:
