@@ -82,7 +82,7 @@ own) and it is left out when empty. Readers must not depend on it.
 | key | written by | content |
 |---|---|---|
 | `build` | app, CLI | `software`, `commit` (short hash of HEAD at build time), `profile`, `exe`, `exe_modified_utc` |
-| `host` | app, CLI | `os`, `arch`, `cpus`, `name`; on Linux also `kernel`, `cpu`, `cpu_governor`, `mem_total_mb`, and the load at the start (`load_1m`, `load_5m`, `mem_available_mb`) |
+| `host` | app, CLI | `os`, `arch`, `cpus`, `name`; on Linux also `kernel`, `cpu`, `cpu_governor`, `mem_total_mb`, and the load at the start (`load_1m`, `load_5m`, `mem_available_mb`) and the processor's state where the kernel shows it (`cpu_mhz` of the fastest core, `cpu_temp_c`, `cpu_throttle_ms` since boot, `cpu_max_perf_pct`, `cpu_power_limit_w`) |
 | `command_line` | app, CLI | the program's arguments |
 | `output` | app, CLI | `folder` and its file system (`fs`, Linux: `ntfs3`, `fuseblk`, `btrfs`...) |
 | `app` | app | `picture_mode` and every video setting (`video`) at the start; per receiver its settings, description, C5 `ver` reply and whether the host runs the gain loop; the open views |
@@ -112,7 +112,7 @@ data).
 | `fifo_full` | `polls` (the FX2 found its FIFO full this many times since its last report, about 0.83 us of samples each) |
 | `video_settings` | `picture_mode`, `video` (every video setting), `file_bytes` (each receiver's file size then, in rx order); app, on every change |
 | `rx_stats` | `stats`, `stream`, `dsp_lines_dropped`, `gain`, `connected` (as in `context.start`); app, once a second per receiver, `byte` = that receiver's file size then |
-| `app_stats` | `host` (load, free memory), `rec_queue_dropped`, `views` (lost lines, pipeline rebuilds, filter state); app, once a second |
+| `app_stats` | `host` (load, free memory, processor clock, temperature and limits), `rec_queue_dropped`, `views` (lost lines; pipeline `rebuilds`, and `catchups`, those of them made because the video thread was behind; filter state), `file_bytes` (each receiver's file size then, in rx order); app, once a second. Counters run from when the view was opened |
 
 Floating-point statistics that have no value yet (NaN) are written as null.
 

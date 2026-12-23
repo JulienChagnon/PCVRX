@@ -101,8 +101,43 @@ pub fn host_load() -> Value {
         if let Some(kb) = meminfo_kb("MemAvailable:") {
             m.insert("mem_available_mb".into(), json!(kb / 1024));
         }
+        cpu_state(&mut m);
     }
     Value::Object(m)
+}
+
+/// The processor's clock, temperature and limits. A receiver that falls
+/// behind for a few seconds is most often a processor that slowed down, and
+/// afterwards nothing else shows it. `cpu_mhz` is the fastest core;
+/// `cpu_throttle_ms` counts since boot; the two limits move only when
+/// software lowers them (thermald), not when the processor protects itself.
+#[cfg(target_os = "linux")]
+fn cpu_state(m: &mut Map<String, Value>) {
+    const CPU: &str = "/sys/devices/system/cpu";
+    let number = |p: &str| read_trim(p)?.parse::<u64>().ok();
+    let mhz = (0..std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .filter_map(|c| number(&format!("{CPU}/cpu{c}/cpufreq/scaling_cur_freq")))
+        .max();
+    let temp = std::fs::read_dir("/sys/class/hwmon").ok().and_then(|d| {
+        let mut dirs = d.flatten().map(|e| e.path());
+        let dir = dirs.find(|p| {
+            read_trim(&p.join("name").to_string_lossy()).is_some_and(|n| n == "coretemp" || n == "k10temp")
+        })?;
+        number(&dir.join("temp1_input").to_string_lossy())
+    });
+    let mut put = |key: &str, v: Option<u64>| {
+        if let Some(v) = v {
+            m.insert(key.into(), json!(v));
+        }
+    };
+    put("cpu_mhz", mhz.map(|k| k / 1000));
+    put("cpu_temp_c", temp.map(|t| t / 1000));
+    put("cpu_throttle_ms", number(&format!("{CPU}/cpu0/thermal_throttle/package_throttle_total_time_ms")));
+    put("cpu_max_perf_pct", number(&format!("{CPU}/intel_pstate/max_perf_pct")));
+    put(
+        "cpu_power_limit_w",
+        number("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw").map(|uw| uw / 1_000_000),
+    );
 }
 
 /// The file system a path is on, as the kernel names it ("ntfs3",
@@ -164,6 +199,7 @@ mod tests {
     #[test]
     fn linux_extras() {
         let c = host_context();
+        println!("{}", host_load());
         assert!(c["host"]["load_1m"].is_number());
         assert!(c["host"]["mem_total_mb"].as_u64().unwrap() > 0);
         assert!(fs_type(std::path::Path::new("/proc")).as_deref() == Some("proc"));

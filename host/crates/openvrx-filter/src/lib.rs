@@ -32,7 +32,7 @@ pub mod worker;
 
 pub use field::{Feed, FieldBuffers, FieldMeta};
 pub use library::{register_static, Library};
-pub use live::{FilterReport, LiveFilter, ReportPhase, DEFAULT_DEADLINE_MS};
+pub use live::{FilterReport, Finished,LiveFilter, ReportPhase, DEFAULT_DEADLINE_MS};
 pub use openvrx_filter_abi as abi;
 pub use plugin::{Geometry, Plugin, PluginInfo, PIPELINES};
 pub use stats::{Timing, TimingSummary};

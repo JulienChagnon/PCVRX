@@ -11,6 +11,8 @@ openvrx-dsp = { path = "../../crates/openvrx-dsp" }
 openvrx-video = { path = "../../crates/openvrx-video" }
 openvrx-hw = { path = "../../crates/openvrx-hw" }
 openvrx-filter = { path = "../../crates/openvrx-filter" }
+clap = "4.5"
+clap_complete = "4.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }

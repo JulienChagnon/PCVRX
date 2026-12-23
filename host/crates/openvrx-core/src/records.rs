@@ -94,6 +94,29 @@ pub struct DemodChunk {
     pub damage: Vec<u8>,
 }
 
+/// Colour of one line read from the I/Q beside the video path (NTSC, weak
+/// signals): complex values against an ideal subcarrier that runs on in the
+/// receiver's own time, so burst and picture of all lines share one phase.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WeakColour {
+    /// Time of 0H and length of a grid sample (s).
+    pub t: f64,
+    pub dt: f64,
+    /// Mean over the burst.
+    pub burst: [f32; 2],
+    /// Picture, every [`Self::STEP`] grid samples from [`Self::FIRST`].
+    /// Empty when the line has none.
+    pub uv: Vec<[f32; 2]>,
+}
+
+impl WeakColour {
+    pub const FIRST: usize = 135;
+    pub const STEP: usize = 6;
+    pub const POINTS: usize = 128;
+    /// Grid sample in the middle of the burst values.
+    pub const BURST: f64 = 89.0;
+}
+
 /// One line resampled onto the standard's line-locked grid.
 #[derive(Clone, Debug)]
 pub struct LineRecord {
@@ -111,6 +134,8 @@ pub struct LineRecord {
     pub samples: Vec<f32>,
     /// Wide composite in IRE, either a full row or just burst_range().
     pub chroma_input: Option<Vec<f32>>,
+    /// Colour for weak signals, when the receiver supplies it.
+    pub weak_colour: Option<WeakColour>,
     /// Damage per grid sample, same length.
     pub damage: Vec<u8>,
     pub quality: LineQuality,
@@ -139,6 +164,8 @@ pub struct Field {
     pub chroma_input: Vec<f32>,
     /// A burst alone can update the PLL but cannot supply picture colour.
     pub burst_only: Vec<bool>,
+    /// Per line, or empty when no line has it.
+    pub weak_colour: Vec<WeakColour>,
     pub damage: Vec<u8>,
     pub quality: Vec<LineQuality>,
     /// Receiver that fed each line (COMBINED for blends).
@@ -162,6 +189,7 @@ impl Field {
             video: vec![0.0; lines * width],
             chroma_input: Vec::new(),
             burst_only: Vec::new(),
+            weak_colour: Vec::new(),
             damage: vec![crate::quality::damage::LOST; lines * width],
             quality: vec![LineQuality::UNKNOWN; lines],
             source: vec![COMBINED; lines],
@@ -207,6 +235,12 @@ impl Field {
             } else {
                 row.copy_from_slice(src);
             }
+        }
+        if let Some(w) = &rec.weak_colour {
+            if self.weak_colour.is_empty() {
+                self.weak_colour.resize(self.lines, WeakColour::default());
+            }
+            self.weak_colour[k].clone_from(w);
         }
         self.damage[k * self.width..(k + 1) * self.width].copy_from_slice(&rec.damage);
         self.quality[k] = rec.quality;
@@ -372,6 +406,7 @@ mod tests {
             frame_line: 269,
             samples: vec![50.0; 910],
             chroma_input: None,
+            weak_colour: None,
             damage: vec![0; 910],
             quality: LineQuality::UNKNOWN,
             src_position: 0.0,

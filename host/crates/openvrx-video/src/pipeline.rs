@@ -19,6 +19,7 @@ use crate::combiner::{CombineMode, Combiner, CombinerConfig, CombinerStats};
 use crate::deinterlace::{self, BidiDeinterlacer, DeinterlaceMethod, Deinterlacer, PastDeinterlacer};
 use crate::denoise::{DenoiseConfig, Denoiser, TemporalMode};
 use crate::repair::{RepairConfig, Repairer};
+use crate::streaks::{StreakConfig, Streaks};
 use openvrx_core::{Field, Frame, LineRecord, VideoStandard, YuvField};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -35,6 +36,8 @@ pub struct VideoConfig {
     /// Damage-mask concealment (C1/C2).
     pub repair_enabled: bool,
     pub repair: RepairConfig,
+    /// Removal of thin streaks on weak lines (without `repair_enabled`).
+    pub streaks: StreakConfig,
     pub deinterlace: DeinterlaceMethod,
     pub denoise: DenoiseConfig,
     /// Update the current frame line by line as lines arrive.
@@ -79,6 +82,7 @@ impl VideoConfig {
             },
             repair_enabled: true,
             repair: RepairConfig::default(),
+            streaks: StreakConfig::default(),
             deinterlace: DeinterlaceMethod::EdgeDirectedMA,
             // Chroma smoothing only; the vertical part capped at a sigma of
             // 2 rows (at most 6 rows, 0.2 ms, of lookahead).
@@ -145,6 +149,7 @@ impl VideoConfig {
             color: ColorConfig::default(),
             repair_enabled: false,
             repair: RepairConfig::default(),
+            streaks: StreakConfig::default(),
             deinterlace: DeinterlaceMethod::Bob,
             denoise: DenoiseConfig::off(),
             streaming: true,
@@ -154,12 +159,25 @@ impl VideoConfig {
         }
     }
 
-    /// Preset by name (`low_latency`, `balanced`, `quality`, `raw`).
+    /// What the linear filter of the live view works on: `raw` without the
+    /// thin streaks of weak lines, which a linear filter can only smear.
+    pub fn linear(standard: VideoStandard) -> VideoConfig {
+        VideoConfig {
+            streaks: StreakConfig {
+                enabled: true,
+                ..StreakConfig::default()
+            },
+            ..VideoConfig::raw(standard)
+        }
+    }
+
+    /// Preset by name (`low_latency`, `balanced`, `quality`, `linear`, `raw`).
     pub fn preset(name: &str, standard: VideoStandard) -> Option<VideoConfig> {
         match name {
             "low_latency" => Some(VideoConfig::low_latency(standard)),
             "balanced" => Some(VideoConfig::balanced(standard)),
             "quality" => Some(VideoConfig::quality(standard)),
+            "linear" => Some(VideoConfig::linear(standard)),
             "raw" => Some(VideoConfig::raw(standard)),
             _ => None,
         }
@@ -202,6 +220,8 @@ pub struct PipelineStats {
     pub assembler: AssemblerStats,
     pub repair: crate::repair::RepairStats,
     pub frames: u64,
+    /// Fields left out for having almost no picture lines.
+    pub stubs: u64,
     /// Last field's stage times and an exponential average.
     pub last: StageTimings,
     pub average: StageTimings,
@@ -230,6 +250,7 @@ pub struct VideoPipeline {
     assembler: FieldAssembler,
     color: ColorDecoder,
     repair: Repairer,
+    streaks: Streaks,
     deint: Deint,
     denoise: Denoiser,
     work: Option<Work>,
@@ -271,6 +292,7 @@ impl VideoPipeline {
             assembler: FieldAssembler::new(std),
             color,
             repair: Repairer::new(std, &cfg.repair),
+            streaks: Streaks::default(),
             deint,
             denoise: Denoiser::new(std, &cfg.denoise),
             work: None,
@@ -373,7 +395,15 @@ impl VideoPipeline {
 
     fn feed_combined(&mut self, l: &LineRecord, out: &mut PipelineOutput, emit: bool) {
         let res = self.assembler.push(l);
-        for f in res.completed {
+        for (f, stub) in res.completed.into_iter().zip(res.stubs) {
+            // A field with (almost) nothing of the picture would show as a
+            // black one: the picture before it stays instead.
+            if stub {
+                self.stats.stubs += 1;
+                self.pending_lines = 0;
+                self.assembler.recycle(f);
+                continue;
+            }
             if let Some(r) = self.finish_field(Arc::new(f), out, emit) {
                 merge(&mut out.updated_rows, r);
             }
@@ -382,6 +412,9 @@ impl VideoPipeline {
             self.pending_lines += 1;
             if self.pending_lines >= self.cfg.stream_batch_lines.max(1) {
                 self.pending_lines = 0;
+                if self.assembler.mostly_lost() {
+                    return;
+                }
                 if let Some(r) = self.advance_streaming() {
                     merge(&mut out.updated_rows, r);
                 }
@@ -469,8 +502,14 @@ impl VideoPipeline {
             let r = self.repair.advance(&w.yuv, w.yuv_ready, false, &mut w.rep, par);
             w.rep_ready = w.rep_ready.max(r.end);
         } else {
-            copy_lines(&w.yuv, &mut w.rep, w.rep_ready..w.yuv_ready);
-            w.rep_ready = w.yuv_ready;
+            // Streaks are told from the line below, too.
+            let on = self.cfg.streaks.enabled;
+            let ready = if on { w.yuv_ready.saturating_sub(1).max(w.rep_ready) } else { w.yuv_ready };
+            copy_lines(&w.yuv, &mut w.rep, w.rep_ready..ready);
+            if on {
+                self.streaks.clean(&self.cfg.streaks, &w.yuv, &mut w.rep, w.rep_ready..ready);
+            }
+            w.rep_ready = ready;
         }
         self.timing.repair_ns += ns(t);
 
@@ -478,14 +517,17 @@ impl VideoPipeline {
             return None;
         };
         let t = Instant::now();
-        let rows = deinterlace::rows_ready(self.cfg.standard, self.cfg.deinterlace, &w.rep, w.rep_ready, false);
+        let off = deinterlace::row_offset(self.cfg.deinterlace, self.cfg.standard, w.parity);
+        // Weak-signal colour looks a few lines further ahead.
+        let rows = deinterlace::rows_ready(self.cfg.standard, self.cfg.deinterlace, &w.rep, w.rep_ready, false)
+            .min(self.color.weak.rows_ready(off));
         let denoise_on = self.cfg.denoise.is_active();
         let mut updated = None;
         if rows > w.di_rows {
             let target = if denoise_on { &mut self.di_frame } else { &mut self.current };
             d.render_rows(&w.rep, w.di_rows..rows, target, par);
-            let off = deinterlace::row_offset(self.cfg.deinterlace, self.cfg.standard, w.parity);
             self.color.split.apply(target, w.di_rows..rows, off);
+            self.color.weak.apply(target, w.di_rows..rows, off);
             if !denoise_on {
                 updated = Some(w.di_rows..rows);
             }
@@ -531,6 +573,10 @@ impl VideoPipeline {
         } else {
             let n = w.yuv.lines;
             copy_lines(&w.yuv, &mut w.rep, w.rep_ready..n);
+            if self.cfg.streaks.enabled {
+                self.streaks.clean(&self.cfg.streaks, &w.yuv, &mut w.rep, w.rep_ready..n);
+                self.streaks.remember(&w.yuv);
+            }
             w.rep.first_ns = w.yuv.first_ns;
             w.rep.last_ns = w.yuv.last_ns;
         }
@@ -554,6 +600,7 @@ impl VideoPipeline {
                 d.render_rows(&rep, w.di_rows..h, target, par);
                 let off = deinterlace::row_offset(self.cfg.deinterlace, self.cfg.standard, rep.parity);
                 self.color.split.apply(target, w.di_rows..h, off);
+                self.color.weak.apply(target, w.di_rows..h, off);
                 target.meta = openvrx_core::FrameMeta {
                     standard: Some(rep.standard),
                     seq: 0,

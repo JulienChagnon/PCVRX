@@ -32,6 +32,7 @@
 pub mod burst;
 mod split;
 pub mod transform;
+mod weak;
 
 use crate::util::{RowsMut, box5_into, design_bandpass, design_lowpass, dilate_u8, scratch, scratch_any, smoothstep};
 use burst::{measure_burst, BurstMeasure, BurstTracker, LineColor, TrackerConfig};
@@ -217,6 +218,7 @@ pub struct ColorDecoder {
     cfg: ColorConfig,
     tracker: BurstTracker,
     pub(crate) split: split::Split,
+    pub(crate) weak: weak::Weak,
     burst_core: Range<usize>,
     history: VecDeque<HistField>,
     work: Option<FieldWork>,
@@ -247,6 +249,7 @@ impl ColorDecoder {
             k,
             cfg: cfg.clone(),
             split: split::Split::new(tracker.clone()),
+            weak: weak::Weak::new(),
             tracker,
             burst_core: core,
             history: VecDeque::new(),
@@ -316,6 +319,7 @@ impl ColorDecoder {
     pub fn reset(&mut self) {
         self.tracker.reset();
         self.split.reset();
+        self.weak.reset();
         self.history.clear();
         self.work = None;
         self.last_key = None;
@@ -416,6 +420,7 @@ impl ColorDecoder {
         wk.lc.resize(lines, LineColor::default());
         wk.lc_done = 0;
         self.split.begin(active_lines);
+        self.weak.begin(field.seq, active_lines);
         wk.y_raw.resize(n_dec * w, 0.0);
         wk.u_raw.resize(n_dec * wu, 0.0);
         wk.v_raw.resize(n_dec * wu, 0.0);
@@ -494,8 +499,12 @@ impl ColorDecoder {
             if !k.mono && !field.chroma_input.is_empty() {
                 self.split.step(field, n, work.first, k, self.burst_core.clone());
             }
+            if !k.mono && !field.weak_colour.is_empty() {
+                self.weak.step(field, n, work.first, k);
+            }
             work.lc_done += 1;
         }
+        self.weak.advance(complete);
 
         // 3. Transform block rows.
         if let Some(tp) = &k.transform {

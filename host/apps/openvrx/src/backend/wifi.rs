@@ -296,22 +296,9 @@ fn adapters(exe: &PathBuf) -> Result<Vec<String>, String> {
 /// full scale (+-512 in 10-bit units, the adapter's 12-bit +-2048 / 4);
 /// its divider sets the rate (240 MHz / 12 = 20 MS/s, / 6 = 40 MS/s).
 ///
-/// The 40 MS/s channel filter goes by rate, not by USB ID: what it must
-/// pass is set by the video signal, and every adapter the bridge opens
-/// delivers the same samples. A filter the user changed is left alone.
+/// The values are in `openvrx_dsp::twopath`, shared with the offline tools.
 fn dsp_config(base: &RxDspConfig, fs: f64, invert: bool) -> RxDspConfig {
-    let mut cfg = openvrx_dsp::twopath::adapter_dsp_config(base, fs, invert);
-    if fs == 40e6 && std::env::var("OPENVRX_SPLIT_CHROMA").as_deref() == Ok("1") {
-        cfg.split_chroma = true;
-    }
-    if fs == 40e6 && cfg.channel_filter == openvrx_dsp::ChannelFilterConfig::default() {
-        cfg.channel_filter.min_cutoff_hz = 3.25e6;
-        cfg.channel_filter.cn_lo_db = 7.0;
-        cfg.channel_filter.follow_hz = Some(1.75e6);
-        // Keeps up with fades of a few milliseconds.
-        cfg.channel_filter.cn_smooth = 0.3;
-    }
-    cfg
+    openvrx_dsp::twopath::live_adapter_dsp_config(base, fs, invert)
 }
 
 /// Starts the bridge and the DSP thread.
@@ -951,13 +938,22 @@ mod tests {
         let mut base = RxDspConfig::default();
         let cfg = dsp_config(&base, 40e6, false);
         assert_eq!(cfg.channel_filter.min_cutoff_hz, 3.25e6);
-        assert_eq!(cfg.channel_filter.cn_lo_db, 7.0);
+        assert_eq!(cfg.channel_filter.cn_lo_db, 2.0);
         assert_eq!(cfg.channel_filter.follow_hz, Some(1.75e6));
         assert_eq!(cfg.channel_filter.cn_hi_db, 10.0);
         assert_eq!(cfg.channel_filter.cutoff_hz, 8e6);
         assert_eq!(dsp_config(&base, 20e6, false).channel_filter, base.channel_filter);
         base.channel_filter.min_cutoff_hz = 4e6;
         assert_eq!(dsp_config(&base, 40e6, false).channel_filter, base.channel_filter);
+    }
+
+    #[test]
+    fn black_level_speed_goes_by_rate_and_keeps_the_users_value() {
+        let mut base = RxDspConfig::default();
+        assert_eq!(dsp_config(&base, 40e6, false).sync.level_noise_ire, 0.5);
+        assert_eq!(dsp_config(&base, 20e6, false).sync, base.sync);
+        base.sync.level_noise_ire = 0.3;
+        assert_eq!(dsp_config(&base, 40e6, false).sync, base.sync);
     }
 
     /// Two antennas of one FM video signal (same LO and clock, B three
@@ -1085,6 +1081,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Only the live case: both antennas at 40 MS/s.
+    #[test]
+    #[ignore]
+    fn wifi_speed_combine40() {
+        let (st, lines, wall) = run_chain_fs(WifiDiversity::Combine, 15.0, 0.6, 40e6, Arc::default());
+        eprintln!("Combine 40 MS/s: DSP {:.2} s per s, lock {:?}, lines {lines}", wall / 0.6, st.lock);
     }
 
     /// Front-end stages one by one at 40 MS/s, s per s of signal (cargo

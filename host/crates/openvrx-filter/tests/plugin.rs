@@ -141,6 +141,41 @@ fn live_filter_shows_the_plugin_picture_in_time() {
 }
 
 #[test]
+fn the_caller_is_free_while_the_plugin_works() {
+    use openvrx_filter::Finished;
+    let mut lf = LiveFilter::start(&fixture(), r#"{"mode":"probe","sleep_ms":60}"#, 2000.0);
+    assert!(matches!(lf.wait_ready(READY), Phase::Ready(_)));
+    let f = picture(16, 8, 7);
+    let t0 = Instant::now();
+    assert!(lf.begin(&f, false));
+    assert!(matches!(lf.finish(false), Finished::Running));
+    assert!(t0.elapsed() < Duration::from_millis(40), "{:?}", t0.elapsed());
+    // The picture comes with the field it was made from, not a later one.
+    let mut polls = 0;
+    loop {
+        match lf.finish(false) {
+            Finished::Running => polls += 1,
+            Finished::Filtered { out, field, .. } => {
+                assert_eq!((out.y[0], out.y[6], out.y[7]), (0.0, 16.0, 8.0));
+                assert_eq!(field.y, f.y);
+                assert_eq!(out.meta.field_seq, f.meta.field_seq);
+                break;
+            }
+            Finished::Plain(_) => panic!("not in time"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(polls > 5 && !lf.running());
+    // Past the deadline the field itself, once.
+    lf.set_deadline_ms(5.0);
+    assert!(lf.begin(&f, false));
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(matches!(lf.finish(false), Finished::Plain(p) if p.y == f.y));
+    let r = lf.report();
+    assert_eq!((r.fields, r.shown, r.late), (2, 1, 1));
+}
+
+#[test]
 fn slow_plugin_fields_are_late_and_shown_plain() {
     let mut lf = LiveFilter::start(&fixture(), r#"{"mode":"identity","sleep_ms":60}"#, 5.0);
     assert!(matches!(lf.wait_ready(READY), Phase::Ready(_)));
@@ -162,8 +197,10 @@ fn slow_plugin_fields_are_late_and_shown_plain() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(lf.report().busy_ms > 0.0);
-    // With a generous deadline the same plugin is on time again.
-    std::thread::sleep(Duration::from_millis(200));
+    // With a generous deadline the same plugin is on time again, once both fields are through.
+    while lf.report().timing.count < 2 && t2.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     lf.set_deadline_ms(500.0);
     assert!(lf.field(&picture(8, 4, 2), false).is_some());
     assert_eq!(lf.report().shown, 1);

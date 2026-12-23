@@ -156,6 +156,7 @@ impl CompositeEncoder {
                     damage: vec![damage::NONE; samples.len()],
                     samples,
                     chroma_input: None,
+                    weak_colour: None,
                     quality: q,
                     src_position: 0.0,
                     src_line_len: p.samples_per_line as f64,

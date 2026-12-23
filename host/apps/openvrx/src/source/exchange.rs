@@ -221,6 +221,11 @@ impl FrameExchange {
         self.wake_lines.store(lines, Ordering::Relaxed);
     }
 
+    /// The display shows whole fields or frames, never lines.
+    fn whole_fields(&self) -> bool {
+        self.wake_lines.load(Ordering::Relaxed) == u32::MAX
+    }
+
     pub fn set_waker(&self, waker: Waker) {
         *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
     }
@@ -327,6 +332,13 @@ pub struct FrameProducer {
 }
 
 impl FrameProducer {
+    /// Rows should wait for the end of their field: the display would not
+    /// show them sooner, and one that takes a field late would find the
+    /// top of the next field over it.
+    pub fn whole_fields(&self) -> bool {
+        self.exchange.whole_fields()
+    }
+
     /// Publishes `update.rows` of `frame` and wakes the display.
     pub fn publish(&mut self, frame: &Frame, update: RowUpdate) {
         let w = frame.width;

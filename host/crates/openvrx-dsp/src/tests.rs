@@ -374,6 +374,42 @@ fn relevels_when_the_slicer_sees_no_pulses_at_good_cn() {
     assert!(without + 5 >= n, "without the check it recovered after {without} of {n} lines");
 }
 
+/// Largest error of black (IRE, mean of the porch behind the burst) in the
+/// first 20 lines after each of six 8 ms fades down to `cn`.
+fn black_after_fades(cn: f64, level_cn_db: f32) -> f32 {
+    let spec = SigSpec { cn_db: Some(25.0), rms_adc: 60.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    cfg.sync.level_cn_db = level_cn_db;
+    let mut r = run(spec.clone(), cfg, secs(&spec, 0.1), 4096);
+    let mut worst = 0f32;
+    for _ in 0..6 {
+        r.gen.set_cn(Some(cn));
+        feed(&mut r, secs(&spec, 0.008), 4096);
+        let back = r.gen.lines.last().expect("lines").h0;
+        r.gen.set_cn(Some(25.0));
+        feed(&mut r, secs(&spec, 0.012), 4096);
+        let len = r.gen.line_samples();
+        let after = r.lines.iter().filter(|l| l.src_position > back + 2.0 * len && l.src_position < back + 22.0 * len);
+        for l in after.filter(|l| !l.quality.flags.contains(LineFlags::VBI)) {
+            worst = worst.max((l.samples[108..118].iter().sum::<f32>() / 10.0).abs());
+        }
+    }
+    worst
+}
+
+/// Noise in a deep fade must not drag the black level along: the picture
+/// went black in the fade and came back too dark.
+#[test]
+fn a_deep_fade_does_not_move_black() {
+    // Not deeper: there the lock is lost and the levels are measured anew.
+    let cn = -6.0;
+    let (old, new) = (black_after_fades(cn, -100.0), black_after_fades(cn, SyncConfig::default().level_cn_db));
+    println!("C/N {cn}: black off by up to {old:.1} IRE after a fade, {new:.1} now");
+    assert!(old > 15.0, "the fade no longer moves black ({old:.1} IRE), so this tests nothing");
+    assert!(new < 0.35 * old, "black off by {new:.1} IRE, {old:.1} without the limit");
+}
+
 /// Line-start error against the camera's true line start, over every
 /// emitted line after `from` (coasted lines included: they are shown too):
 /// RMS about the mean in us, and the share of FLYWHEEL lines.
@@ -463,6 +499,37 @@ fn follow_edge_adds_little_jitter_without_wobble() {
         let (on, _) = follow_run(SyncConfig::default().follow_edge_us, cn, 0.0);
         let (off, _) = follow_run(0.0, cn, 0.0);
         assert!(on <= off + extra, "C/N {cn}: start error {on:.4} us with follow vs {off:.4} us without");
+    }
+}
+
+/// A real jump of the line timing is still followed: at once on a good
+/// signal, within a field on a weak one.
+#[test]
+fn a_real_line_jump_is_followed() {
+    let weak = SyncConfig::default().relock_cn_db;
+    for (cn, relock_cn_db, lines) in [(25.0, weak, 8), (8.0, weak, 263), (4.0, weak, 263), (8.0, -100.0, 263), (4.0, -100.0, 263)] {
+        let spec = SigSpec { cn_db: Some(cn), ..SigSpec::default() };
+        let mut cfg = cfg_for(&spec);
+        cfg.sync.relock_cn_db = relock_cn_db;
+        let mut r = run(spec.clone(), cfg, secs(&spec, 0.06), 4096);
+        let from = r.lines.len();
+        let us = 1e6 / r.gen.sample_rate();
+        // 5 us of signal vanish without a word to the receiver.
+        let lost = (5.0 / us) as usize & !1;
+        let _ = r.gen.next(lost);
+        feed(&mut r, secs(&spec, 0.025), 4096);
+        // Record positions count pushed samples, the generator all of them.
+        let off: Vec<bool> = r.lines[from..]
+            .iter()
+            .map(|l| {
+                let x = l.src_position + lost as f64;
+                let h0 = r.gen.lines.iter().map(|t| t.h0).min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs())).unwrap();
+                ((x - h0) * us).abs() > 0.4
+            })
+            .collect();
+        let last = off.iter().rposition(|&o| o).map_or(0, |k| k + 1);
+        println!("C/N {cn}, weak under {relock_cn_db}: on the new position after {last} lines of {}", off.len());
+        assert!(off.len() > 100 && last > 0 && last <= lines, "C/N {cn}: {last} lines to follow a jump");
     }
 }
 
@@ -591,10 +658,14 @@ fn overlapped_pushes_match_one_long_push() {
     };
     let long = replay(false, true);
     assert!(long.len() > 3000, "{} lines", long.len());
+    let colour = |l: &openvrx_core::LineRecord| l.weak_colour.as_ref().map(|c| (c.t, c.burst, c.uv.clone()));
+    let with = long.iter().filter(|l| l.weak_colour.is_some()).count();
+    assert!(with * 10 > long.len() * 9, "{with} lines with colour of {}", long.len());
     for thread in [true, false] {
         let short = replay(true, thread);
         assert_eq!(long.len(), short.len());
         for (a, b) in long.iter().zip(&short) {
+            assert_eq!(colour(a), colour(b));
             assert_eq!((a.src_position, a.field_seq, a.frame_line), (b.src_position, b.field_seq, b.frame_line));
             assert_eq!(a.samples, b.samples);
             assert_eq!(a.damage, b.damage);
@@ -1013,4 +1084,32 @@ fn diag_tracker_response() {
         }
         println!("{row}");
     }
+}
+
+/// The camera's coupling moves black and sync tip together, fast when the
+/// scene gets bright. The depth between them is the gain: it must not change.
+#[test]
+fn a_shift_of_the_whole_signal_keeps_the_gain() {
+    let spec = SigSpec { cn_db: Some(28.0), ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    let (dev, blank) = (spec.deviation, spec.blank_hz);
+    let mut r = run(spec.clone(), cfg, secs(&spec, 0.1), 4096);
+    let line = r.gen.line_samples().ceil() as usize;
+    let mut worst = 0f32;
+    for turn in 0..4 {
+        let from = r.lines.len();
+        for k in 1..=6 {
+            let up = if turn % 2 == 0 { k } else { 6 - k };
+            r.gen.set_modulation(dev, blank + 100e3 * up as f64);
+            feed(&mut r, line, 4096);
+        }
+        feed(&mut r, 70 * line, 4096);
+        for l in r.lines[from..].iter().filter(|l| !l.quality.flags.contains(LineFlags::VBI)) {
+            let mean = |a: usize, b: usize| l.samples[a..b].iter().sum::<f32>() / (b - a) as f32;
+            worst = worst.max((mean(108, 118) - mean(20, 50) - 40.0).abs());
+        }
+    }
+    println!("sync depth off by up to {worst:.1} IRE");
+    assert!(worst < 5.0, "sync depth off by {worst:.1} IRE");
 }

@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use openvrx_core::quality::damage;
 use openvrx_core::{Field, Frame, LineRecord, VideoStandard};
 use openvrx_video::metrics::{psnr, Region};
 use openvrx_video::pipeline::{VideoConfig, VideoPipeline};
@@ -39,6 +40,48 @@ fn lines(std: VideoStandard, fields: u64) -> (Vec<LineRecord>, Vec<openvrx_video
 
 fn same(a: &Frame, b: &Frame) -> bool {
     a.y == b.y && a.u == b.u && a.v == b.v && a.damage == b.damage && a.row_source == b.row_source
+}
+
+/// After a dip the receiver may start a field and leave it a few lines later,
+/// or jump to the end of one: the picture before it stays, no black one.
+#[test]
+fn a_field_without_picture_lines_is_not_shown() {
+    for std in VideoStandard::ALL {
+        let (recs, _) = lines(std, 6);
+        // `cut`: where field 2 breaks off. In "last line" one line ends both
+        // that field, which has a picture, and its own, which has none.
+        for (what, cut, keep) in [("start", 400, 0..9u16), ("end", 400, 248..400), ("last line", 200, 400..400)] {
+            let recs = recs.iter().filter(|l| match l.field_seq {
+                2 => l.field_line < cut,
+                3 => {
+                    let last = l.field_line as usize + 1 == std.params().field_lines(l.parity);
+                    keep.contains(&l.field_line) || (keep.is_empty() && last)
+                }
+                _ => true,
+            });
+            for name in ["low_latency", "raw"] {
+                let mut cfg = VideoConfig::preset(name, std).unwrap();
+                cfg.streaming = true;
+                cfg.emit_frames = true;
+                let mut p = VideoPipeline::new(&cfg);
+                let (mut seen, mut dark) = (Vec::new(), 0);
+                for l in recs.clone() {
+                    let out = p.push_combined_line(l);
+                    seen.extend(out.frames_completed.iter().map(|f| f.meta.field_seq));
+                    // What the display shows from the second field on.
+                    if l.field_seq >= 2 && out.updated_rows.is_some() {
+                        let f = p.current_frame();
+                        let mid = f.width * (f.height / 4)..f.width * (f.height * 3 / 4);
+                        let lost = f.damage[mid.clone()].iter().filter(|&&d| d == damage::LOST).count();
+                        dark += (lost * 2 > mid.len()) as usize;
+                    }
+                }
+                assert_eq!(seen, [0, 1, 2, 4, 5][..seen.len()], "{std:?} {name} {what}");
+                assert!(seen.len() >= 4, "{std:?} {name} {what}: {seen:?}");
+                assert_eq!((dark, p.stats().stubs), (0, 1), "{std:?} {name} {what}");
+            }
+        }
+    }
 }
 
 #[test]

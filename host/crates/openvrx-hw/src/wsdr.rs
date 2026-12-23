@@ -216,26 +216,34 @@ const SCALE: f32 = 0.25;
 /// Splits a bank into path A and path B (cleared first), 10-bit units.
 /// Path B is left empty when the bank has only path A.
 pub fn unpack_bank(data: &[u8], flags: u32, a: &mut Vec<Complex32>, b: &mut Vec<Complex32>) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports AVX2 (checked above).
+        return unsafe { unpack_avx2(data, flags, a, b) };
+    }
+    unpack_any(data, flags, a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_avx2(data: &[u8], flags: u32, a: &mut Vec<Complex32>, b: &mut Vec<Complex32>) {
+    unpack_any(data, flags, a, b)
+}
+
+#[inline(always)]
+fn unpack_any(data: &[u8], flags: u32, a: &mut Vec<Complex32>, b: &mut Vec<Complex32>) {
     a.clear();
     b.clear();
-    let n = data.len() / 8;
-    a.reserve(n);
     let words = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")));
-    for w in words.clone() {
-        a.push(Complex32::new(s12(w, 0) * SCALE, s12(w, 12) * SCALE));
-    }
+    // `extend` knows the length: no capacity check per sample.
+    a.extend(words.clone().map(|w| Complex32::new(s12(w, 0) * SCALE, s12(w, 12) * SCALE)));
     if flags & FLAG_TWO_PATHS == 0 {
         return;
     }
-    b.reserve(n);
     if flags & FLAG_CU != 0 {
-        for w in words {
-            b.push(Complex32::new(s12(w, 44) * SCALE, s12(w, 32) * SCALE));
-        }
+        b.extend(words.map(|w| Complex32::new(s12(w, 44) * SCALE, s12(w, 32) * SCALE)));
     } else {
-        for w in words {
-            b.push(Complex32::new(s12(w, 24) * SCALE, s12(w, 36) * SCALE));
-        }
+        b.extend(words.map(|w| Complex32::new(s12(w, 24) * SCALE, s12(w, 36) * SCALE)));
     }
 }
 
@@ -574,7 +582,7 @@ pub mod rec {
         /// Appends `x` (10-bit units, DC removed) to `out` as 8x8 words.
         /// Returns the gain when it changes, which applies from this block.
         pub fn push(&mut self, x: &[Complex32], out: &mut Vec<u8>) -> Option<f32> {
-            let p = x.iter().map(|z| z.norm_sqr() as f64).sum::<f64>() / x.len().max(1) as f64;
+            let p = power(x) / x.len().max(1) as f64;
             let rms10 = (p as f32).sqrt().max(1e-3);
             let want = || {
                 // 8-bit steps are 4 units: rms8 = rms10 * g / 4.
@@ -606,16 +614,134 @@ pub mod rec {
                 }
             }
             let g = self.gain().unwrap_or(1.0) * 0.25;
-            // Into a sized slice, no push per byte: this runs on 80 M values
-            // a second at 40 MS/s and the loop vectorises this way.
             let start = out.len();
             out.resize(start + 2 * x.len(), 0);
-            let q = |v: f32| (v * g).floor().clamp(-128.0, 127.0) as i8 as u8;
-            for (w, z) in out[start..].chunks_exact_mut(2).zip(x) {
-                w[0] = q(z.im);
-                w[1] = q(z.re);
-            }
+            pack(x, g, &mut out[start..]);
             changed.map(|l| (l as f32).exp2())
+        }
+    }
+
+    /// Sum of |x|^2, in eight sums side by side so that it vectorises.
+    #[inline(always)]
+    fn power_any(x: &[Complex32]) -> f64 {
+        let mut s = [0f64; 8];
+        let blocks = x.chunks_exact(8);
+        let rest: f64 = blocks.remainder().iter().map(|z| z.norm_sqr() as f64).sum();
+        for c in blocks {
+            for (s, z) in s.iter_mut().zip(c) {
+                *s += z.norm_sqr() as f64;
+            }
+        }
+        s.iter().sum::<f64>() + rest
+    }
+
+    /// `x` times `g` as 8x8 words (Q byte, then I byte).
+    #[inline(always)]
+    fn pack_any(x: &[Complex32], g: f32, out: &mut [u8]) {
+        let q = |v: f32| (v * g).floor().clamp(-128.0, 127.0) as i8 as u8;
+        for (w, z) in out.chunks_exact_mut(2).zip(x) {
+            w[0] = q(z.im);
+            w[1] = q(z.re);
+        }
+    }
+
+    // Both run on 160 M values a second at 40 MS/s with two antennas. The
+    // baseline x86-64 target has no rounding instruction, so there every
+    // `floor` is a function call; the AVX2 builds below take a third of the time.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn power_avx2(x: &[Complex32]) -> f64 {
+        power_any(x)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pack_avx2(x: &[Complex32], g: f32, out: &mut [u8]) {
+        pack_any(x, g, out)
+    }
+
+    fn power(x: &[Complex32]) -> f64 {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2 (checked above).
+            return unsafe { power_avx2(x) };
+        }
+        power_any(x)
+    }
+
+    fn pack(x: &[Complex32], g: f32, out: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2 (checked above).
+            return unsafe { pack_avx2(x, g, out) };
+        }
+        pack_any(x, g, out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Noise over the whole range and beyond, plus the awkward values.
+        fn samples(n: usize) -> Vec<Complex32> {
+            let mut s = 1u32;
+            let mut r = move || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 8) as f32 / (1 << 24) as f32 * 1400.0 - 700.0
+            };
+            let mut x: Vec<Complex32> = (0..n).map(|_| Complex32::new(r(), r())).collect();
+            let odd = [0.0, -0.0, 508.0, 511.9, -512.0, -512.1, 1e9, -1e9, f32::NAN, 4.0, -4.0, 3.9999998];
+            for (z, v) in x.iter_mut().zip(odd) {
+                *z = Complex32::new(v, -v);
+            }
+            x
+        }
+
+        #[test]
+        fn fast_packing_writes_the_same_bytes() {
+            for n in [0, 1, 7, 8, 9, 1000, 8192] {
+                let x = samples(n);
+                for g in [0.25f32 / 16.0, 0.25, 1.0, 1024.0] {
+                    let mut a = vec![0; 2 * n];
+                    pack(&x, g, &mut a);
+                    let q = |v: f32| (v * g).floor().clamp(-128.0, 127.0) as i8 as u8;
+                    let b: Vec<u8> = x.iter().flat_map(|z| [q(z.im), q(z.re)]).collect();
+                    assert_eq!(a, b, "n {n}, g {g}");
+                    pack_any(&x, g, &mut a);
+                    assert_eq!(a, b, "baseline, n {n}, g {g}");
+                }
+            }
+            let x = &samples(8191)[12..];
+            let one: f64 = x.iter().map(|z| z.norm_sqr() as f64).sum();
+            assert!((power(x) / one - 1.0).abs() < 1e-12);
+        }
+
+        /// us per bank of 8192 samples and antenna (a bank lasts 205 us):
+        /// cargo test --release -p openvrx-hw pack_cost -- --ignored --nocapture
+        #[test]
+        #[ignore]
+        fn pack_cost() {
+            use std::hint::black_box as bb;
+            let x: Vec<Complex32> = samples(8204)[12..].to_vec();
+            let mut out = vec![0; 2 * x.len()];
+            let time = |f: &mut dyn FnMut()| {
+                (0..20)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        (0..200).for_each(|_| f());
+                        t.elapsed().as_secs_f64() * 1e6 / 200.0
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let old_sum = time(&mut || {
+                bb(bb(&x).iter().map(|z| z.norm_sqr() as f64).sum::<f64>());
+            });
+            let old_pack = time(&mut || pack_any(bb(&x), bb(0.1), bb(&mut out)));
+            let new_sum = time(&mut || {
+                bb(power(bb(&x)));
+            });
+            let new_pack = time(&mut || pack(bb(&x), bb(0.1), bb(&mut out)));
+            eprintln!("old: sum {old_sum:.1}, pack {old_pack:.1}; new: sum {new_sum:.1}, pack {new_pack:.1}");
         }
     }
 
@@ -764,6 +890,40 @@ mod tests {
         assert!(s.error.is_empty());
         assert_eq!((s.late_drops, s.stale), (0, 0));
         assert!(s.gave_up.is_empty());
+    }
+
+    /// us per bank (a bank lasts 205 us), and the same samples as one by one:
+    /// cargo test --release -p openvrx-hw unpack_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn unpack_cost() {
+        let data: Vec<u8> = (0..65536u32).map(|k| (k.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let old = |flags: u32, a: &mut Vec<Complex32>, b: &mut Vec<Complex32>| {
+            a.clear();
+            b.clear();
+            for c in data.chunks_exact(8) {
+                let w = u64::from_le_bytes(c.try_into().unwrap());
+                a.push(Complex32::new(s12(w, 0) * SCALE, s12(w, 12) * SCALE));
+                let (i, q) = if flags & FLAG_CU != 0 { (44, 32) } else { (24, 36) };
+                b.push(Complex32::new(s12(w, i) * SCALE, s12(w, q) * SCALE));
+            }
+        };
+        let time = |f: &mut dyn FnMut(&mut Vec<Complex32>, &mut Vec<Complex32>)| {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                let t = Instant::now();
+                (0..200).for_each(|_| f(std::hint::black_box(&mut a), std::hint::black_box(&mut b)));
+                best = best.min(t.elapsed().as_secs_f64() * 1e6 / 200.0);
+            }
+            (best, a, b)
+        };
+        for flags in [FLAG_TWO_PATHS, FLAG_TWO_PATHS | FLAG_CU] {
+            let (t0, a0, b0) = time(&mut |a, b| old(flags, a, b));
+            let (t1, a1, b1) = time(&mut |a, b| unpack_bank(&data, flags, a, b));
+            assert!(a0 == a1 && b0 == b1);
+            eprintln!("flags {flags}: {t0:.1} us before, {t1:.1} us now");
+        }
     }
 
     #[test]

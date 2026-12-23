@@ -43,6 +43,7 @@ pub mod meter;
 pub mod predetect;
 pub mod probe;
 pub mod spectrum;
+pub mod subcarrier;
 pub mod sync;
 #[cfg(any(test, feature = "testsig"))]
 pub mod testsig;
@@ -210,9 +211,244 @@ struct Mid {
     /// Gain steps and clicks (aligned input indices) found in this block.
     steps: Vec<u64>,
     clicks: Vec<u64>,
+    colour: ColourBlock,
+    /// The colour thread has this block's `colour`.
+    colour_sent: bool,
     host_ns: u64,
     /// Smoothed C/N (dB) when the block was demodulated (C/N-dependent video low-pass).
     cn_db: f32,
+    /// For the middle stage; what it gives back is in `told`.
+    todo: bool,
+    ask: Ask,
+    told: Told,
+}
+
+/// What the front half leaves for the middle stage of a block.
+#[derive(Default)]
+struct Ask {
+    /// The channel filter's output, when the follower demodulates it.
+    re: Vec<f32>,
+    im: Vec<f32>,
+    /// Otherwise the demodulated block (rad per sample) and its |z|^2.
+    demodulated: bool,
+    d: Vec<f32>,
+    envd: Vec<f32>,
+    /// Mean input power, C/N and the channel filter's share of the noise.
+    p_raw: f64,
+    cn_lin: f64,
+    nfrac: f64,
+    /// The last lines known, and the NCO shift of this block.
+    snap: Option<TbcSnap>,
+    shift: f64,
+    /// NCO shift at the first output sample, where it changes, and to what.
+    shifts: (f64, usize, f64),
+    d_pre: usize,
+    d_clicks: usize,
+}
+
+/// What the middle stage measured on a block.
+#[derive(Default)]
+struct Told {
+    mean_rad: f64,
+    clicks: u64,
+    wraps: u64,
+    /// Demodulator, click repair, scaling.
+    ns: [u64; 3],
+}
+
+/// Middle stage of the chain: the filter that follows the carrier, click
+/// repair and the scaling to Hz.
+struct Middle {
+    rx: RxId,
+    fs: f64,
+    follow: Option<Follow>,
+    colour: Option<ColourStage>,
+    clicks: ClickRepair,
+    margin_ire: Option<f32>,
+    mag_delay_c: Delay<f32>,
+    d2: Vec<f32>,
+    tmp_f: Vec<f32>,
+    tap: Option<TapPoint>,
+    tap_buf: Option<DemodChunk>,
+}
+
+/// Lowest and highest legal video frequency (sync tip, peak white) after an
+/// NCO at `shift`, while locked.
+fn level_range(snap: &TbcSnap, shift: f64) -> Option<(f64, f64)> {
+    let (tip, blank) = snap.levels.filter(|_| snap.lock == LockState::Locked)?;
+    let sync = -(snap.standard?.params().sync_ire as f64);
+    let white = blank + (blank - tip) * 100.0 / sync;
+    Some((tip.min(white) - shift, tip.max(white) - shift))
+}
+
+impl Middle {
+    fn process(&mut self, mid: &mut Mid) {
+        let mut clock = Instant::now();
+        let mut lap = |ns: &mut u64| {
+            let now = Instant::now();
+            *ns = (now - clock).as_nanos() as u64;
+            clock = now;
+        };
+        let ask = &mut mid.ask;
+        let n = mid.env.len();
+        let shift_now = ask.shift;
+        let k_hz = self.fs / std::f64::consts::TAU;
+        ask.d.resize(n, 0.0);
+        ask.envd.resize(n, 0.0);
+        let mut nfrac = ask.nfrac;
+        if let Some(f) = &mut self.follow {
+            if !ask.demodulated {
+                f.adapt(mid.cn_db);
+                let legal = ask.snap.as_ref().and_then(|s| level_range(s, shift_now));
+                f.process(&mut ask.re, &mut ask.im, legal.map(|(a, b)| ((a / k_hz) as f32, (b / k_hz) as f32)), &mut ask.d);
+                if let Some(s) = &mut self.colour {
+                    let (cos, sin) = f.mixer();
+                    mid.colour.mixer[0].extend_from_slice(cos);
+                    mid.colour.mixer[1].extend_from_slice(sin);
+                    mid.colour_sent = s.submit(&mut mid.colour);
+                }
+                power(&ask.re, &ask.im, &mut ask.envd);
+            }
+            nfrac = nfrac.min(2.0 * f.cutoff_hz() / self.fs);
+        }
+        // Mean frequency, for the AFC's acquisition.
+        mid.told.mean_rad = vmath::sums12(&ask.d).0 / n.max(1) as f64;
+        lap(&mut mid.told.ns[0]);
+        // Click repair.
+        let chs_power = ask.p_raw * ask.cn_lin / (1.0 + ask.cn_lin) + (ask.p_raw / (1.0 + ask.cn_lin) * nfrac).max(1e-9);
+        self.clicks.video_bounds = match (self.margin_ire, &ask.snap) {
+            (Some(m), Some(TbcSnap { levels: Some((tip, blank)), standard: Some(std), lock: LockState::Locked, .. })) if m >= 0.0 => {
+                // The last locked levels are absolute Hz. The discriminator
+                // sees radians per sample relative to the current NCO.
+                let hz_per_ire = (tip - blank) / std.params().sync_ire as f64;
+                let white = blank + 100.0 * hz_per_ire;
+                let pad = m as f64 * hz_per_ire.abs();
+                let rad = |hz: f64| ((hz - shift_now) / k_hz) as f32;
+                Some((rad(tip.min(white) - pad), rad(tip.max(white) + pad)))
+            }
+            _ => None,
+        };
+        self.d2.clear();
+        self.clicks.process(&ask.d, &ask.envd, chs_power as f32, &mut self.d2, &mut mid.dmg);
+        for &c in &self.clicks.events {
+            let idx = mid.seg_start as i64 + c - ask.d_pre as i64;
+            if idx >= 0 {
+                mid.clicks.push(idx as u64);
+            }
+        }
+        mid.told.clicks = self.clicks.events.len() as u64;
+        mid.told.wraps = self.clicks.wraps;
+        self.clicks.events.clear();
+        lap(&mut mid.told.ns[1]);
+        // Hz with the NCO shift added back at the right sample.
+        mid.hz.resize(n, 0.0);
+        let (sh0, split, sh1) = ask.shifts;
+        to_hz(&self.d2[..split], k_hz, sh0, &mut mid.hz[..split]);
+        to_hz(&self.d2[split..n], k_hz, sh1, &mut mid.hz[split..n]);
+        // Envelope magnitude aligned with the click output (the back half
+        // delays it further for the video tap).
+        if self.tap.is_some() {
+            self.tmp_f.clear();
+            self.tmp_f.extend(ask.envd.iter().map(|&e| e.sqrt()));
+            let mut mag_c = Vec::new();
+            self.mag_delay_c.run(&self.tmp_f, &mut mag_c);
+            if self.tap == Some(TapPoint::Demod) {
+                let first_idx = mid.start as i64 - (ask.d_pre + ask.d_clicks) as i64;
+                tap_push(&mut self.tap_buf, self.rx, self.fs, first_idx, &mid.hz, &mag_c, &mid.dmg, mid.host_ns);
+            }
+            mid.mag_c = Some(mag_c);
+        }
+        lap(&mut mid.told.ns[2]);
+        mid.todo = false;
+    }
+}
+
+/// One block's input and output of the colour stage.
+#[derive(Default)]
+struct ColourBlock {
+    /// The block before the channel filter.
+    wide: [Vec<f32>; 2],
+    /// Cosine and sine of the follower's mixing angles.
+    mixer: [Vec<f32>; 2],
+    out: subcarrier::Baseband,
+}
+
+impl ColourBlock {
+    fn clear(&mut self) {
+        for b in self.wide.iter_mut().chain(&mut self.mixer) {
+            b.clear();
+        }
+        self.out.uv.clear();
+    }
+
+    fn run(&mut self, s: &mut subcarrier::Subcarrier) {
+        s.input(&self.wide[0], &self.wide[1]);
+        s.process(&self.mixer[0], &self.mixer[1], &mut self.out);
+    }
+}
+
+enum ColourJob {
+    Restart { start: u64, delay: usize },
+    Block(ColourBlock),
+}
+
+/// Where the colour stage runs. Its own thread works on a block while the
+/// front half finishes it and the back half filters its video, so neither
+/// waits. The back half takes one result per block, in order: the lines do
+/// not depend on the threading.
+enum ColourStage {
+    Inline(Box<subcarrier::Subcarrier>),
+    Thread(Sender<ColourJob>),
+}
+
+impl ColourStage {
+    fn new(rx: RxId, fs: f64, thread: bool) -> (ColourStage, Option<Receiver<ColourBlock>>) {
+        let s = Box::new(subcarrier::Subcarrier::new(fs));
+        if !thread {
+            return (ColourStage::Inline(s), None);
+        }
+        let (jtx, jrx) = mpsc::channel::<ColourJob>();
+        let (dtx, drx) = mpsc::channel::<ColourBlock>();
+        let mut stage = s.clone();
+        // Ends when the front half drops its sender.
+        let run = move || {
+            while let Ok(job) = jrx.recv() {
+                match job {
+                    ColourJob::Restart { start, delay } => stage.restart(start, delay),
+                    ColourJob::Block(mut b) => {
+                        b.run(&mut stage);
+                        if dtx.send(b).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name(format!("openvrx-colour-rx{rx}")).spawn(run) {
+            Ok(_) => (ColourStage::Thread(jtx), Some(drx)),
+            Err(_) => (ColourStage::Inline(s), None),
+        }
+    }
+
+    fn restart(&mut self, start: u64, delay: usize) {
+        match self {
+            ColourStage::Inline(s) => s.restart(start, delay),
+            ColourStage::Thread(jobs) => {
+                let _ = jobs.send(ColourJob::Restart { start, delay });
+            }
+        }
+    }
+
+    /// Runs `block`, or hands it to the thread (true).
+    fn submit(&mut self, block: &mut ColourBlock) -> bool {
+        match self {
+            ColourStage::Inline(s) => {
+                block.run(s);
+                false
+            }
+            ColourStage::Thread(jobs) => jobs.send(ColourJob::Block(std::mem::take(block))).is_ok(),
+        }
+    }
 }
 
 /// C/N-dependent video low-pass: same tap count at every cutoff, designs cached.
@@ -260,6 +496,13 @@ impl Mid {
         self.mag_c = None;
         self.steps.clear();
         self.clicks.clear();
+        self.colour.clear();
+        self.colour_sent = false;
+        self.todo = false;
+        self.ask.re.clear();
+        self.ask.im.clear();
+        self.ask.demodulated = false;
+        self.told = Told::default();
     }
 }
 
@@ -283,6 +526,10 @@ struct Back {
     lpf: SymFir,
     chroma: Option<(Delay<f32>, Vec<f32>)>,
     lpf_adapt: Option<LpfAdapt>,
+    /// Results of the colour thread, one per block handed to it.
+    colour: Option<Receiver<ColourBlock>>,
+    /// How long to spin for them.
+    wait: Duration,
     tbc: Tbc,
     env_delay: Delay<f32>,
     clip_delay: Delay<u8>,
@@ -368,6 +615,13 @@ impl Back {
             let side = self.chroma.as_ref().map(|(_, data)| &data[skip..]);
             self.tbc.append_pair(s, &self.video[skip..], &self.dmg[skip..], &self.env_al[skip..], &self.clip_al[skip..], side);
         }
+        // As late as possible: by now the colour thread is done with it.
+        if let (true, Some(rx)) = (mid.colour_sent, &self.colour) {
+            if let Some(b) = spin_recv(rx, self.wait) {
+                mid.colour = b;
+            }
+        }
+        self.tbc.append_colour(&mid.colour.out);
         let t1 = Instant::now();
         self.tbc.run(LineCtx { rx: self.rx, host_ns: mid.host_ns }, out);
         self.video_ns += (t1 - t0).as_nanos() as u64;
@@ -435,6 +689,15 @@ fn lock(back: &Mutex<Back>) -> MutexGuard<'_, Back> {
     back.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long a stage's thread spins for its next block. Longer spins keep
+/// cores busy for nothing, and the heat costs the processor clock speed.
+const STAGE_SPIN: Duration = Duration::from_micros(20);
+
+/// The same for a finished block that the next step needs right now, in a
+/// live receiver: there the time to wake up counts against real time.
+/// Offline decoders run many at once, and spinning would cost most of the CPU.
+const LIVE_SPIN: Duration = Duration::from_millis(5);
+
 /// Receives with a short spin before blocking: blocks arrive tens of
 /// microseconds apart while a transfer is processed, and waking a parked
 /// thread costs about as much.
@@ -456,7 +719,7 @@ fn spin_recv<T>(rx: &Receiver<T>, spin: Duration) -> Option<T> {
 }
 
 fn worker(back: Arc<Mutex<Back>>, jobs: Receiver<Mid>, done: Sender<Done>) {
-    while let Some(mut mid) = spin_recv(&jobs, Duration::from_micros(300)) {
+    while let Some(mut mid) = spin_recv(&jobs, STAGE_SPIN) {
         let mut lines = Vec::new();
         let snap = {
             let mut b = lock(&back);
@@ -469,17 +732,52 @@ fn worker(back: Arc<Mutex<Back>>, jobs: Receiver<Mid>, done: Sender<Done>) {
     }
 }
 
-/// Where the back half runs.
+/// The middle stage's thread: hands its blocks on to the back half's.
+fn middle_worker(middle: Arc<Mutex<Middle>>, jobs: Receiver<Mid>, next: Sender<Mid>) {
+    while let Some(mut mid) = spin_recv(&jobs, STAGE_SPIN) {
+        middle.lock().unwrap_or_else(|e| e.into_inner()).process(&mut mid);
+        if next.send(mid).is_err() {
+            return;
+        }
+    }
+}
+
+/// Where the stages after the front half run.
 enum Runner {
-    /// On the caller's thread, one block behind the front half.
-    Inline { pending: Option<Mid> },
-    /// On a worker thread, overlapped with the next front-half block.
+    /// On the caller's thread, behind the front half by as many blocks as
+    /// with threads.
+    Inline { pending: VecDeque<Mid> },
+    /// On worker threads, overlapped with the next front-half blocks.
     Thread {
         jobs: Option<Sender<Mid>>,
         done: Receiver<Done>,
-        busy: bool,
-        handle: Option<JoinHandle<()>>,
+        /// Blocks handed over and not collected yet.
+        busy: usize,
+        handles: Vec<JoinHandle<()>>,
     },
+}
+
+impl Runner {
+    fn inline() -> Runner {
+        Runner::Inline { pending: VecDeque::new() }
+    }
+
+    /// Threads for the back half and, given `middle`, the middle stage.
+    fn threads(rx: RxId, middle: Option<Arc<Mutex<Middle>>>, back: Arc<Mutex<Back>>) -> std::io::Result<Runner> {
+        let (jtx, jrx) = mpsc::channel::<Mid>();
+        let (dtx, drx) = mpsc::channel::<Done>();
+        let named = |name: &str| std::thread::Builder::new().name(format!("openvrx-{name}-rx{rx}"));
+        let mut handles = vec![named("tbc").spawn(move || worker(back, jrx, dtx))?];
+        let jobs = match middle {
+            Some(m) => {
+                let (tx, rx) = mpsc::channel::<Mid>();
+                handles.push(named("mid").spawn(move || middle_worker(m, rx, jtx))?);
+                tx
+            }
+            None => jtx,
+        };
+        Ok(Runner::Thread { jobs: Some(jobs), done: drx, busy: 0, handles })
+    }
 }
 
 /// The per-receiver DSP chain.
@@ -488,10 +786,13 @@ enum Runner {
 /// channel filter, demodulator, click repair) and the back (video
 /// low-pass, sync, TBC). Block `j` of the front runs while the back works
 /// on block `j - 1`, on a worker thread when
-/// [`RxDspConfig::pipeline_thread`] is set. Each call to
-/// [`RxDsp::push_bytes`] drains the back half before it returns, so every
-/// line of the pushed data is in `out` and the result does not depend on
-/// the threading. A live source can give that up ([`RxDsp::set_overlap`]).
+/// [`RxDspConfig::pipeline_thread`] is set. With the filter that follows
+/// the carrier, which costs more than the rest of the front, that filter
+/// and the click repair are a stage of their own in between: three blocks
+/// are then in work at a time. Each call to [`RxDsp::push_bytes`] drains
+/// the stages before it returns, so every line of the pushed data is in
+/// `out` and the result does not depend on the threading. A live source can
+/// give that up ([`RxDsp::set_overlap`]).
 pub struct RxDsp {
     rx: RxId,
     cfg: RxDspConfig,
@@ -501,10 +802,13 @@ pub struct RxDsp {
     fe: FrontEnd,
     nco: Nco,
     chan: ChannelFilter,
-    follow: Option<Follow>,
     demod: Demod,
-    clicks: ClickRepair,
     spectrum: Option<SpectrumTap>,
+    /// The middle stage runs apart from the front half (it has the follower).
+    apart: bool,
+    /// The colour stage wants the unfiltered signal.
+    colour: bool,
+    middle: Arc<Mutex<Middle>>,
     back: Arc<Mutex<Back>>,
     runner: Runner,
     /// The last block of a push may still be in the back half, and its
@@ -521,7 +825,6 @@ pub struct RxDsp {
     d_clicks: usize,
     d_video: usize,
     shift_hist: VecDeque<(u64, f64)>,
-    mag_delay_c: Delay<f32>,
     // AFC.
     mean_hz: f64,
     mean_valid: bool,
@@ -531,14 +834,8 @@ pub struct RxDsp {
     re: Vec<f32>,
     im: Vec<f32>,
     words: Vec<u16>,
-    envd: Vec<f32>,
-    d: Vec<f32>,
-    d2: Vec<f32>,
-    tmp_f: Vec<f32>,
-    // Tap.
-    tap: Option<TapPoint>,
-    tap_buf: Option<DemodChunk>,
     // Stats.
+    wraps: u64,
     bytes: u64,
     gaps: u64,
     lost_samples: u64,
@@ -555,15 +852,16 @@ pub struct RxDsp {
 }
 
 /// Names of the timed stages in [`RxStats::stage_ns`]. With the pipeline
-/// thread, "video" and "sync+tbc" run on the second thread.
+/// thread, "video" and "sync+tbc" run on the second thread; with the
+/// carrier-following filter, "demod" and "clicks" on a third.
 pub const STAGES: [&str; 7] = ["frontend", "nco+channel", "demod", "clicks", "video", "sync+tbc", "other"];
 
 impl Drop for RxDsp {
     fn drop(&mut self) {
-        if let Runner::Thread { jobs, handle, .. } = &mut self.runner {
-            // Closing the job channel ends the worker.
+        if let Runner::Thread { jobs, handles, .. } = &mut self.runner {
+            // Closing the job channel ends the workers one after the other.
             jobs.take();
-            if let Some(h) = handle.take() {
+            for h in handles.drain(..) {
                 let _ = h.join();
             }
         }
@@ -648,12 +946,20 @@ impl RxDsp {
             tbc.enable_chroma(cfg.resampler.phases);
             (Delay::new(d_video, 0.0), Vec::new())
         });
+        let (colour, colour_done) = if cfg.weak_colour && fs == 40e6 && follow.is_some() {
+            let (stage, done) = ColourStage::new(rx, fs, cfg.pipeline_thread);
+            (Some(stage), done)
+        } else {
+            (None, None)
+        };
         let back = Back {
             rx,
             fs,
             deemph,
             lpf,
             lpf_adapt,
+            colour: colour_done,
+            wait: STAGE_SPIN,
             chroma,
             tbc,
             env_delay: Delay::new(0, 0.0),
@@ -671,24 +977,25 @@ impl RxDsp {
         };
         let snap = back.snap();
         let back = Arc::new(Mutex::new(back));
+        let apart = follow.is_some();
+        let has_colour = colour.is_some();
+        let middle = Arc::new(Mutex::new(Middle {
+            rx,
+            fs,
+            follow,
+            colour,
+            clicks,
+            margin_ire: cfg.clicks.video_margin_ire,
+            mag_delay_c: Delay::new(0, 0.0),
+            d2: Vec::new(),
+            tmp_f: Vec::new(),
+            tap: None,
+            tap_buf: None,
+        }));
         let runner = if cfg.pipeline_thread {
-            let (jtx, jrx) = mpsc::channel::<Mid>();
-            let (dtx, drx) = mpsc::channel::<Done>();
-            let b = Arc::clone(&back);
-            match std::thread::Builder::new()
-                .name(format!("openvrx-tbc-rx{rx}"))
-                .spawn(move || worker(b, jrx, dtx))
-            {
-                Ok(h) => Runner::Thread {
-                    jobs: Some(jtx),
-                    done: drx,
-                    busy: false,
-                    handle: Some(h),
-                },
-                Err(_) => Runner::Inline { pending: None },
-            }
+            Runner::threads(rx, apart.then(|| Arc::clone(&middle)), Arc::clone(&back)).unwrap_or_else(|_| Runner::inline())
         } else {
-            Runner::Inline { pending: None }
+            Runner::inline()
         };
         let spectrum = cfg.spectrum.enabled.then(|| SpectrumTap::new(&cfg.spectrum, fs));
         let mut s = RxDsp {
@@ -699,10 +1006,11 @@ impl RxDsp {
             fe,
             nco: Nco::new(fs),
             chan,
-            follow,
             demod,
-            clicks,
             spectrum,
+            apart,
+            colour: has_colour,
+            middle,
             back,
             runner,
             overlap: false,
@@ -716,7 +1024,6 @@ impl RxDsp {
             d_clicks: 0,
             d_video,
             shift_hist: VecDeque::new(),
-            mag_delay_c: Delay::new(0, 0.0),
             mean_hz: 0.0,
             mean_valid: false,
             afc_lines: 0,
@@ -724,12 +1031,7 @@ impl RxDsp {
             re: Vec::new(),
             im: Vec::new(),
             words: Vec::new(),
-            envd: Vec::new(),
-            d: Vec::new(),
-            d2: Vec::new(),
-            tmp_f: Vec::new(),
-            tap: None,
-            tap_buf: None,
+            wraps: 0,
             bytes: 0,
             gaps: 0,
             lost_samples: 0,
@@ -762,18 +1064,24 @@ impl RxDsp {
         lock(&self.back)
     }
 
+    /// The middle stage, likewise.
+    fn middle(&self) -> MutexGuard<'_, Middle> {
+        self.middle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// With `on`, a push returns while the back half still works on its last
     /// block, whose lines come with the next push. Pushes of a few blocks
     /// otherwise spend much of their time waiting for that block.
     pub fn set_overlap(&mut self, on: bool) {
         self.settle();
         self.overlap = on;
+        self.back().wait = if on { LIVE_SPIN } else { STAGE_SPIN };
     }
 
     /// Waits for the block a push left in the back half.
     fn settle(&mut self) {
         let mut held = std::mem::take(&mut self.held);
-        self.finish_back(&mut held);
+        self.finish_back(0, &mut held);
         self.held = held;
     }
 
@@ -781,7 +1089,7 @@ impl RxDsp {
     pub fn set_config(&mut self, cfg: RxDspConfig) {
         self.settle();
         let mut fresh = RxDsp::new(self.rx, cfg);
-        fresh.overlap = self.overlap;
+        fresh.set_overlap(self.overlap);
         fresh.held = std::mem::take(&mut self.held);
         fresh.in_index = self.in_index;
         fresh.seg_start = self.in_index;
@@ -789,7 +1097,7 @@ impl RxDsp {
         fresh.gaps = self.gaps;
         fresh.lost_samples = self.lost_samples;
         fresh.gain_steps = self.gain_steps;
-        fresh.tap = self.tap;
+        fresh.middle().tap = self.middle().tap;
         fresh.shift_hist.clear();
         fresh.shift_hist.push_back((self.in_index, fresh.nco.shift_hz()));
         fresh.tuned = self.tuned;
@@ -802,17 +1110,24 @@ impl RxDsp {
     fn restart_chain(&mut self, lut: bool) {
         self.lut_path = lut;
         self.chan.reset();
-        if let Some(f) = &mut self.follow {
+        self.demod.reset();
+        let middle = Arc::clone(&self.middle);
+        let mut m = middle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = &mut m.follow {
             f.reset();
         }
-        self.demod.reset();
-        self.clicks.reset();
-        let dc = if lut { 0 } else { self.chan.delay() + self.follow.as_ref().map_or(0, |f| f.delay()) };
+        m.clicks.reset();
+        let dc = if lut { 0 } else { self.chan.delay() + m.follow.as_ref().map_or(0, |f| f.delay()) };
         self.d_pre = dc + self.demod.extra_delay();
-        self.d_clicks = self.clicks.delay();
+        self.d_clicks = m.clicks.delay();
         let total = self.total_delay();
+        let mixer_delay = self.chan.delay() + m.follow.as_ref().map_or(0, |f| f.mixer_delay());
+        if let Some(s) = &mut m.colour {
+            s.restart(self.in_index, mixer_delay);
+        }
+        m.mag_delay_c = Delay::new(self.d_clicks, 0.0);
+        drop(m);
         self.back().restart(total);
-        self.mag_delay_c = Delay::new(self.d_clicks, 0.0);
         self.seg_start = self.in_index;
     }
 
@@ -877,15 +1192,17 @@ impl RxDsp {
         while pos < re.len() {
             let e = (pos + b).min(re.len());
             let w = words.map(|w| &w[pos..e]);
-            let mid = self.front_block(pos, e, re, im, w, host_ns, out);
-            // The back half of the previous block must be done (and its
-            // AFC applied) before this one is handed over.
-            self.finish_back(out);
+            let mut mid = self.front_block(pos, e, re, im, w, host_ns, out);
+            // The back half of the previous block (with a middle stage the
+            // one before) must be done, and its AFC applied, before this
+            // one is handed over.
+            self.finish_back(self.apart as usize, out);
+            mid.ask.snap = Some(self.snap);
             self.submit(mid);
             pos = e;
         }
         if !self.overlap {
-            self.finish_back(out);
+            self.finish_back(0, out);
         }
     }
 
@@ -893,13 +1210,13 @@ impl RxDsp {
     fn submit(&mut self, mid: Mid) {
         let failed = match &mut self.runner {
             Runner::Inline { pending } => {
-                *pending = Some(mid);
+                pending.push_back(mid);
                 None
             }
             Runner::Thread { jobs, busy, .. } => match jobs.as_ref() {
                 Some(tx) => match tx.send(mid) {
                     Ok(()) => {
-                        *busy = true;
+                        *busy += 1;
                         None
                     }
                     Err(e) => Some(e.0),
@@ -909,17 +1226,31 @@ impl RxDsp {
         };
         if let Some(mid) = failed {
             // Worker gone (it panicked): run inline from now on.
-            self.runner = Runner::Inline { pending: Some(mid) };
+            self.runner = Runner::Inline { pending: VecDeque::from([mid]) };
         }
     }
 
-    /// Waits for the back half's block in flight (if any), collects its
-    /// lines and runs the AFC on the result.
-    fn finish_back(&mut self, out: &mut Vec<LineRecord>) {
+    /// Waits until at most `leave` blocks are in flight.
+    fn finish_back(&mut self, leave: usize, out: &mut Vec<LineRecord>) {
+        while match &self.runner {
+            Runner::Inline { pending } => pending.len(),
+            Runner::Thread { busy, .. } => *busy,
+        } > leave
+        {
+            self.finish_one(out);
+        }
+    }
+
+    /// Waits for the oldest block in flight, collects its lines and runs
+    /// the AFC on the result.
+    fn finish_one(&mut self, out: &mut Vec<LineRecord>) {
         let mut worker_gone = false;
         let done = match &mut self.runner {
-            Runner::Inline { pending } => match pending.take() {
+            Runner::Inline { pending } => match pending.pop_front() {
                 Some(mut mid) => {
+                    if mid.todo {
+                        self.middle.lock().unwrap_or_else(|e| e.into_inner()).process(&mut mid);
+                    }
                     let mut b = lock(&self.back);
                     let before = out.len();
                     b.process(&mut mid, out);
@@ -930,11 +1261,11 @@ impl RxDsp {
                 None => None,
             },
             Runner::Thread { done, busy, .. } => {
-                if !*busy {
+                if *busy == 0 {
                     None
                 } else {
-                    *busy = false;
-                    match spin_recv(done, Duration::from_millis(5)) {
+                    *busy -= 1;
+                    match spin_recv(done, if self.overlap { LIVE_SPIN } else { STAGE_SPIN }) {
                         Some(d) => {
                             let n = d.lines.len();
                             out.extend(d.lines);
@@ -950,11 +1281,14 @@ impl RxDsp {
         };
         if worker_gone {
             // Worker gone (it panicked): its block is lost; carry on inline.
-            self.runner = Runner::Inline { pending: None };
+            self.runner = Runner::inline();
         }
         if let Some((mut mid, new_lines, snap)) = done {
             self.snap = snap;
             let t = Instant::now();
+            if self.apart {
+                self.take_told(&mid);
+            }
             self.afc(new_lines);
             self.stage_ns[6] += t.elapsed().as_nanos() as u64;
             mid.clear();
@@ -962,17 +1296,25 @@ impl RxDsp {
         }
     }
 
-    /// Lowest and highest legal video frequency (sync tip, peak white) after
-    /// the NCO, while locked.
-    fn level_range(&self) -> Option<(f64, f64)> {
-        let (tip, blank) = self.snap.levels.filter(|_| self.snap.lock == LockState::Locked)?;
-        let sync = -(self.snap.standard?.params().sync_ire as f64);
-        let white = blank + (blank - tip) * 100.0 / sync;
-        let shift = self.nco.shift_hz();
-        Some((tip.min(white) - shift, tip.max(white) - shift))
+    /// Takes over what the middle stage measured on a block.
+    fn take_told(&mut self, mid: &Mid) {
+        let told = &mid.told;
+        // Mean frequency (AFC acquisition) in absolute Hz.
+        let mean_abs = told.mean_rad * self.fs / std::f64::consts::TAU + mid.ask.shift;
+        if self.mean_valid {
+            self.mean_hz += 0.2 * (mean_abs - self.mean_hz);
+        } else {
+            self.mean_hz = mean_abs;
+            self.mean_valid = true;
+        }
+        self.clicks_seen += told.clicks;
+        self.wraps = told.wraps;
+        for (s, ns) in self.stage_ns[2..].iter_mut().zip(told.ns) {
+            *s += ns;
+        }
     }
 
-    /// Front half of one block: returns the block for the back half.
+    /// Front half of one block: returns the block for the stages after it.
     #[allow(clippy::too_many_arguments)]
     fn front_block(
         &mut self,
@@ -1006,7 +1348,7 @@ impl RxDsp {
         let lut = words.is_some() && self.cfg.demod == DemodKind::LutAngle;
         if lut != self.lut_path {
             // Path change: flush through a zero-length gap.
-            self.finish_back(out);
+            self.finish_back(0, out);
             self.gap_internal(0);
             self.restart_chain(lut);
         }
@@ -1020,9 +1362,6 @@ impl RxDsp {
             };
             if !lut {
                 self.chan.adapt(self.cn_smooth_db);
-                if let Some(f) = &mut self.follow {
-                    f.adapt(self.cn_smooth_db);
-                }
             }
         }
         let cn_lin = if self.cn_smooth_db.is_finite() {
@@ -1033,108 +1372,56 @@ impl RxDsp {
         let p_raw = self.fe.mean_power().max(1e-6);
         let a2 = p_raw * cn_lin / (1.0 + cn_lin);
         let nfrac = if lut { 1.0 } else { self.chan.noise_fraction() };
-        let nfrac = self.follow.as_ref().map_or(nfrac, |f| nfrac.min(2.0 * f.cutoff_hz() / self.fs));
-        let n2 = (p_raw / (1.0 + cn_lin) * nfrac).max(1e-9);
+        let n2 =(p_raw / (1.0 + cn_lin) * nfrac).max(1e-9);
         let chs = ChannelState {
             power: a2 + n2,
             cn: a2 / n2,
         };
         let shift_now = self.nco.shift_hz();
-        self.d.resize(n, 0.0);
-        self.envd.resize(n, 0.0);
+        mid.ask.demodulated = lut || !self.apart;
+        if mid.ask.demodulated {
+            mid.ask.d.resize(n, 0.0);
+            mid.ask.envd.resize(n, 0.0);
+        }
         if lut {
             let dc = self.fe.dc();
             let corr = if self.cfg.iq_correction.enabled { self.fe.iq_correction() } else { (0.0, 1.0) };
             self.demod.update_lut(dc, corr, self.step_i);
             let w_shift = (std::f64::consts::TAU * shift_now / self.fs) as f32;
-            self.demod.process_words(words.unwrap_or(&[]), w_shift, &mut self.d);
-            self.envd.copy_from_slice(&mid.env);
+            self.demod.process_words(words.unwrap_or(&[]), w_shift, &mut mid.ask.d);
+            mid.ask.envd.copy_from_slice(&mid.env);
         } else {
             self.nco.process(re, im);
-            self.chan.process(re, im);
-            let legal = self.level_range();
-            if let Some(f) = &mut self.follow {
-                lap(&mut self.stage_ns, 1);
-                let k = std::f64::consts::TAU / self.fs;
-                f.process(re, im, legal.map(|(a, b)| ((a * k) as f32, (b * k) as f32)), &mut self.d);
-                power(re, im, &mut self.envd);
-            } else {
-                power(re, im, &mut self.envd);
-                lap(&mut self.stage_ns, 1);
-                self.demod.process(re, im, chs, &mut self.d);
+            if self.colour {
+                mid.colour.wide[0].extend_from_slice(re);
+                mid.colour.wide[1].extend_from_slice(im);
             }
-        }
-        // Mean frequency (AFC acquisition) in absolute Hz.
-        let k_hz = self.fs / std::f64::consts::TAU;
-        let mean_rad = vmath::sums12(&self.d).0 / n.max(1) as f64;
-        let mean_abs = mean_rad * k_hz + shift_now;
-        if self.mean_valid {
-            self.mean_hz += 0.2 * (mean_abs - self.mean_hz);
-        } else {
-            self.mean_hz = mean_abs;
-            self.mean_valid = true;
+            self.chan.process(re, im);
+            if mid.ask.demodulated {
+                power(re, im, &mut mid.ask.envd);
+                lap(&mut self.stage_ns, 1);
+                self.demod.process(re, im, chs, &mut mid.ask.d);
+            } else {
+                mid.ask.re.extend_from_slice(re);
+                mid.ask.im.extend_from_slice(im);
+                lap(&mut self.stage_ns, 1);
+            }
         }
         lap(&mut self.stage_ns, 2);
-        // Click repair.
-        self.clicks.video_bounds = match (
-            self.cfg.clicks.video_margin_ire,
-            self.snap.levels,
-            self.snap.standard,
-            self.snap.lock,
-        ) {
-            (Some(m), Some((tip, blank)), Some(std), LockState::Locked) if m >= 0.0 => {
-                // The last locked levels are absolute Hz. The discriminator
-                // sees radians per sample relative to the current NCO.
-                let hz_per_ire = (tip - blank) / std.params().sync_ire as f64;
-                let white = blank + 100.0 * hz_per_ire;
-                let pad = m as f64 * hz_per_ire.abs();
-                let rad = |hz: f64| ((hz - shift_now) / k_hz) as f32;
-                Some((rad(tip.min(white) - pad), rad(tip.max(white) + pad)))
-            }
-            _ => None,
-        };
-        self.d2.clear();
-        let ev0 = self.clicks.events.len();
-        self.clicks.process(&self.d, &self.envd, chs.power as f32, &mut self.d2, &mut mid.dmg);
-        let pre = self.d_pre as i64;
-        for &c in &self.clicks.events[ev0..] {
-            let idx = self.seg_start as i64 + c - pre;
-            if idx >= 0 {
-                mid.clicks.push(idx as u64);
-            }
-        }
-        self.clicks_seen += (self.clicks.events.len() - ev0) as u64;
-        self.clicks.events.clear();
-        lap(&mut self.stage_ns, 3);
-        // Hz with the NCO shift added back at the right sample.
         let d_ck = (self.d_pre + self.d_clicks) as i64;
-        mid.hz.resize(n, 0.0);
-        let first_idx = start as i64 - d_ck; // input index of d2[0]
+        let first_idx = start as i64 - d_ck; // input index of the block's first output
         while self.shift_hist.len() > 1 && (self.shift_hist[1].0 as i64) <= first_idx {
             self.shift_hist.pop_front();
         }
         // Samples from `split` on use the next entry of the history.
-        let (sh0, split, sh1) = if self.shift_hist.len() > 1 {
+        mid.ask.shifts = if self.shift_hist.len() > 1 {
             let at = self.shift_hist[1].0 as i64 - first_idx;
             (self.shift_hist[0].1, at.clamp(0, n as i64) as usize, self.shift_hist[1].1)
         } else {
             (self.shift_hist[0].1, n, 0.0)
         };
-        to_hz(&self.d2[..split], k_hz, sh0, &mut mid.hz[..split]);
-        to_hz(&self.d2[split..n], k_hz, sh1, &mut mid.hz[split..n]);
-        // Envelope magnitude aligned with the click output (the back half
-        // delays it further for the video tap).
-        if self.tap.is_some() {
-            self.tmp_f.clear();
-            self.tmp_f.extend(self.envd.iter().map(|&e| e.sqrt()));
-            let mut mag_c = Vec::new();
-            self.mag_delay_c.run(&self.tmp_f, &mut mag_c);
-            if self.tap == Some(TapPoint::Demod) {
-                tap_push(&mut self.tap_buf, self.rx, self.fs, first_idx, &mid.hz, &mag_c, &mid.dmg, host_ns);
-            }
-            mid.mag_c = Some(mag_c);
-        }
-        lap(&mut self.stage_ns, 4);
+        (mid.ask.p_raw, mid.ask.cn_lin, mid.ask.nfrac) = (p_raw, cn_lin, nfrac);
+        (mid.ask.d_pre, mid.ask.d_clicks, mid.ask.shift) = (self.d_pre, self.d_clicks, shift_now);
         mid.start = start;
         mid.total = self.total_delay();
         mid.seg_start = self.seg_start;
@@ -1143,15 +1430,23 @@ impl RxDsp {
         self.in_index += n as u64;
         self.proc_samples += n as u64;
         self.stage_samples += n as u64;
+        mid.todo = true;
+        if !self.apart {
+            mid.ask.snap = Some(self.snap);
+            self.middle().process(&mut mid);
+            self.take_told(&mid);
+        }
         mid
     }
 
     /// Enables (Some) or disables (None) the demodulator tap.
     pub fn set_demod_tap(&mut self, point: Option<TapPoint>) {
         self.settle();
-        self.tap = point;
-        self.tap_buf = None;
-        self.mag_delay_c = Delay::new(self.d_clicks, 0.0);
+        let mut m = self.middle();
+        m.tap = point;
+        m.tap_buf = None;
+        m.mag_delay_c = Delay::new(self.d_clicks, 0.0);
+        drop(m);
         let mut b = self.back();
         b.tap_buf = None;
         b.mag_delay_v = Delay::new(self.d_video, 0.0);
@@ -1161,7 +1456,7 @@ impl RxDsp {
     /// (delay compensated: `first_sample` is the input sample index).
     pub fn demod_tap(&mut self) -> Option<DemodChunk> {
         let video = self.back().tap_buf.take();
-        self.tap_buf.take().or(video)
+        self.middle().tap_buf.take().or(video)
     }
 
     /// AFC: once enough lines are out, steer the NCO toward the target.
@@ -1345,7 +1640,7 @@ impl RxDsp {
             field_rate_hz: field_rate,
             clicks_per_s: self.clicks_rate,
             glitch_ppm: raw.glitch_ppm,
-            wraps: self.clicks.wraps,
+            wraps: self.wraps,
             lines_out: rep.lines_out,
             relocks: rep.relocks,
             coasted_lines: rep.coasted_lines,

@@ -15,6 +15,7 @@
 //! recording, Enter play; Esc or B back to the live picture.
 
 use crate::player::{fmt_time, Player};
+use crate::signal::Graph;
 use crate::theme::{self, ACCENT, ACCENT_SOFT, BG, DIM, FAINT, HOVER, LINE, RAISED, TEXT};
 use crate::tools::{InputKind, JobState, Jobs, ToolSpec};
 use egui::{Align2, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -248,6 +249,8 @@ pub struct Library {
     /// Name of the selected entry.
     selected: Option<String>,
     pub player: Player,
+    /// C/N and lost sync of the selected recording, under the player.
+    graph: Graph,
     search: String,
     pub jobs: Jobs,
     tools_dir: PathBuf,
@@ -269,6 +272,7 @@ impl Library {
             scan_error: None,
             selected: None,
             player: Player::default(),
+            graph: Graph::default(),
             search: String::new(),
             jobs: Jobs::default(),
             tools_dir,
@@ -362,6 +366,7 @@ impl Library {
             return;
         }
         self.selected = Some(e.name.clone());
+        self.graph.select(e.raw.as_ref().map(|r| r.sidecar.as_path()));
         match e.videos.first().map(|v| v.path.clone()) {
             Some(p) => self.player.open(&p),
             None => self.player.close(),
@@ -451,18 +456,21 @@ impl Library {
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let w = ui.available_width() - 140.0;
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter").desired_width(w));
-            let busy = self.scanning.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Refresh")).on_hover_text("Read the folder again").clicked() {
-                self.rescan();
-            }
+        // The buttons first, from the right, and the filter gets the rest: a row wider than the
+        // panel would push the panel wider every frame, until it covers the player.
+        let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Folder").on_hover_text("Open the folder in the file manager").clicked() {
                 if let Err(e) = open_external(&self.folder) {
                     self.notes.push(format!("error: cannot open the folder: {e}"));
                 }
             }
+            let busy = self.scanning.is_some();
+            if ui.add_enabled(!busy, egui::Button::new("Refresh")).on_hover_text("Read the folder again").clicked() {
+                self.rescan();
+            }
+            let w = ui.available_width();
+            ui.add_sized([w, row.y], egui::TextEdit::singleline(&mut self.search).hint_text("Filter"));
         });
         ui.add_space(6.0);
         if let Some(e) = &self.scan_error {
@@ -568,6 +576,11 @@ impl Library {
                 }
             }
         });
+        if let (Some(video), Some(dur)) = (self.player.path.clone(), self.player.duration()) {
+            if let Some(t) = self.graph.show(ui, &e.name, &video, self.player.shown_s, dur) {
+                self.player.seek(t.0, t.1);
+            }
+        }
     }
 
     fn files_ui(&mut self, ui: &mut egui::Ui, e: &Entry) {
@@ -658,6 +671,7 @@ impl Library {
         });
         let mut cancel = None;
         let mut play = None;
+        let mut open: Option<PathBuf> = None;
         let mut toggle_log = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for j in self.jobs.list.iter().rev() {
@@ -679,7 +693,12 @@ impl Library {
                         }
                         if j.state == JobState::Done {
                             if let Some(o) = j.output.as_ref().filter(|o| o.exists()) {
-                                if ui.small_button("Play").clicked() {
+                                // A tool may write a folder (a report): that opens outside.
+                                if o.is_dir() {
+                                    if ui.small_button("Open").clicked() {
+                                        open = Some(o.clone());
+                                    }
+                                } else if ui.small_button("Play").clicked() {
                                     play = Some(o.clone());
                                 }
                             }
@@ -722,6 +741,11 @@ impl Library {
         }
         if let Some(id) = toggle_log {
             self.log_open = if self.log_open == Some(id) { None } else { Some(id) };
+        }
+        if let Some(p) = open {
+            if let Err(e) = open_external(&p) {
+                self.notes.push(format!("error: cannot open {}: {e}", p.display()));
+            }
         }
         if let Some(p) = play {
             self.player.open(&p);

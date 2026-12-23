@@ -65,6 +65,40 @@ pub fn adapter_dsp_config(base: &RxDspConfig, fs: f64, invert: bool) -> RxDspCon
     c
 }
 
+/// [`adapter_dsp_config`] with the settings the live app gives an adapter.
+/// The app and the offline tools both take them from here, so a recording
+/// decodes as it did live.
+///
+/// They go by rate, not by USB ID: what the channel filter must pass is set
+/// by the video signal, and every adapter the bridge opens delivers the same
+/// samples. A filter or black level speed changed in `base` is left alone.
+///
+/// Test switches (environment): OPENVRX_SPLIT_CHROMA=1, OPENVRX_WEAK_COLOUR=0.
+pub fn live_adapter_dsp_config(base: &RxDspConfig, fs: f64, invert: bool) -> RxDspConfig {
+    let mut cfg = adapter_dsp_config(base, fs, invert);
+    if fs == 40e6 && std::env::var("OPENVRX_SPLIT_CHROMA").as_deref() == Ok("1") {
+        cfg.split_chroma = true;
+    }
+    if std::env::var("OPENVRX_WEAK_COLOUR").as_deref() == Ok("0") {
+        cfg.weak_colour = false;
+    }
+    if fs == 40e6 && cfg.channel_filter == crate::ChannelFilterConfig::default() {
+        cfg.channel_filter.min_cutoff_hz = 3.25e6;
+        // Opens from here to `cn_hi_db`: any later and white OSD text turns
+        // black in short dips of a good signal.
+        cfg.channel_filter.cn_lo_db = 2.0;
+        cfg.channel_filter.follow_hz = Some(1.75e6);
+        // Keeps up with fades of a few milliseconds.
+        cfg.channel_filter.cn_smooth = 0.3;
+    }
+    // FPV cameras move their black level by several IRE within a field when the scene gets bright.
+    // The default follows that over dozens of lines, which leaves bands too dark or too bright.
+    if fs == 40e6 && cfg.sync.level_noise_ire == crate::SyncConfig::default().level_noise_ire {
+        cfg.sync.level_noise_ire = 0.5;
+    }
+    cfg
+}
+
 /// Phase-continuous frequency shift by -f (content at +f moves to 0 Hz):
 /// the adapter's tuning grid leaves the channel `shift_hz` off its centre.
 #[derive(Default)]

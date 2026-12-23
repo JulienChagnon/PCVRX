@@ -21,6 +21,7 @@
 use super::BackendContext;
 use super::video_rec::{video_path, VideoRecorder, VideoTap};
 use crate::commands::{AppCommand, BackendEvent, MessageLevel, RecordingStatus, VideoRecordingStatus};
+use crate::disk;
 use super::wifi::{self, WifiRadio};
 use crate::settings::{
     ControlMode, DiversityMode, GainMode, ReceiverSettings, SignalSource, SourceSettings, VideoSettings, ViewSource,
@@ -33,7 +34,7 @@ use crate::source::{
 use openvrx_core::clock::now_ns;
 use openvrx_core::{LanePreset, LineRecord, RawBlock, RxId, VideoStandard};
 use openvrx_dsp::{RxDsp, RxDspConfig, RxEvent, RxStats};
-use openvrx_filter::{FilterReport, LiveFilter, Phase as PluginPhase, PluginInfo};
+use openvrx_filter::{FilterReport, Finished, LiveFilter, Phase as PluginPhase, PluginInfo};
 use openvrx_format::{Event, EventKind, ReceiverInfo, RecordingSource, RecordingWriter, Sidecar, WriterOptions};
 use openvrx_hw::c5::{find_c5_ports, C5Client, C5Event, C5Settings, ClientConfig, PortConnector, PortSelector};
 use openvrx_hw::control::{GainConfig, GainLoop, GainTable};
@@ -442,8 +443,10 @@ struct VideoHealth {
     /// Lines the display lost since the view opened: the assembler's missing
     /// and late lines plus the combiner's late lines, over every rebuild.
     lost_lines: AtomicU64,
-    /// Pipeline rebuilds by the health check.
+    /// Pipeline rebuilds: by the health check, and `catchups`.
     rebuilds: AtomicU64,
+    /// Times the video thread was behind, dropped its queue and started anew.
+    catchups: AtomicU64,
     last_rebuild_ns: AtomicU64,
     /// Bumped by the backend where the picture's history breaks (retune,
     /// receiver reset): the filter plugin starts its history afresh.
@@ -658,10 +661,41 @@ struct ViewPlugin {
     filter: LiveFilter,
     /// The info the pipeline is configured for (Some while ready).
     applied: Option<Arc<PluginInfo>>,
+    /// How to publish the field the plugin works on (Some while it does).
+    waiting: Option<RowUpdate>,
     failure_logged: bool,
 }
 
 impl ViewPlugin {
+    /// Publishes the field the plugin was given once its picture is there or
+    /// its deadline has passed (`wait`: holds the caller until then). True
+    /// while the plugin still works on it.
+    fn show_finished(
+        &mut self,
+        wait: bool,
+        dense: openvrx_video::DensePatches,
+        producer: &mut FrameProducer,
+        tap: &VideoTap,
+    ) -> bool {
+        let Some(update) = self.waiting.take() else {
+            return false;
+        };
+        let shown = match self.filter.finish(wait) {
+            Finished::Running => {
+                self.waiting = Some(update);
+                return true;
+            }
+            Finished::Filtered { out, conf, field } => {
+                openvrx_video::unsure::show_unsure(out, field, conf, dense);
+                &*out
+            }
+            Finished::Plain(field) => field,
+        };
+        producer.publish(shown, update);
+        tap.offer(shown);
+        false
+    }
+
     /// Starts, keeps or drops the plugin to match the settings.
     fn sync(slot: &mut Option<ViewPlugin>, v: &VideoSettings) {
         match v.plugin() {
@@ -672,6 +706,7 @@ impl ViewPlugin {
                     *slot = Some(ViewPlugin {
                         filter: LiveFilter::start(path, &config, v.plugin_deadline_ms),
                         applied: None,
+                        waiting: None,
                         failure_logged: false,
                     });
                 }
@@ -734,8 +769,9 @@ fn video_loop(
     ViewPlugin::sync(&mut plugin, &current);
     *health.filter.lock().unwrap_or_else(|e| e.into_inner()) = plugin_report(&plugin, &current);
     let mut breaks_seen = health.breaks.load(Ordering::Relaxed);
-    // Lines whose rows wait for the end of their field (plugin ready).
+    // Lines whose rows wait for the end of their field, and the first such row.
     let mut held_lines = 0u32;
+    let mut held_from: Option<usize> = None;
     let mark_break = |plugin: &mut Option<ViewPlugin>| {
         if let Some(vp) = plugin.as_mut() {
             vp.filter.mark_break();
@@ -752,6 +788,7 @@ fn video_loop(
             let dropped = lines.try_iter().take(LINE_QUEUE).count() as u64;
             health.lost_lines.fetch_add(dropped, Ordering::Relaxed);
             health.rebuilds.fetch_add(1, Ordering::Relaxed);
+            health.catchups.fetch_add(1, Ordering::Relaxed);
             health.last_rebuild_ns.store(now_ns(), Ordering::Relaxed);
             catchups += 1;
             let now = now_ns();
@@ -771,7 +808,18 @@ fn video_loop(
         if lines.len() > SHED_BACKLOG {
             shed.backing_up();
         }
-        let line = match lines.recv_timeout(Duration::from_millis(100)) {
+        // The plugin's picture is shown as soon as it is there, between the
+        // lines of the next field. Lines come every 64 us; the short wait
+        // is for a signal that stops.
+        let mut wait = Duration::from_millis(100);
+        if let Some(vp) = plugin.as_mut().filter(|vp| vp.waiting.is_some()) {
+            if vp.show_finished(false, current.dense_patches, &mut producer, &video_tap) {
+                wait = Duration::from_micros(500);
+            } else {
+                *health.filter.lock().unwrap_or_else(|e| e.into_inner()) = plugin_report(&plugin, &current);
+            }
+        }
+        let line = match lines.recv_timeout(wait) {
             Ok(l) => l,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -804,6 +852,7 @@ fn video_loop(
         if pipe.as_ref().is_none_or(|(s, _)| *s != standard) {
             let cfg = shed.apply(video_config_with(&current, standard, info.as_deref()));
             pipe = Some((standard, VideoPipeline::new(&cfg)));
+            held_from = None;
             check = HealthCheck::new();
             mark_break(&mut plugin);
         }
@@ -829,33 +878,39 @@ fn video_loop(
                         vp.filter.mark_break();
                     }
                     let steady = p.config().deinterlace == DeinterlaceMethod::LineDouble;
-                    let shown = match vp.filter.field_conf(f, steady) {
-                        Some((out, conf)) => {
-                            openvrx_video::unsure::show_unsure(out, f, conf, current.dense_patches);
-                            &*out
-                        }
-                        None => f,
+                    let update = RowUpdate {
+                        rows: 0..f.height,
+                        lines: std::mem::take(&mut held_lines),
+                        field_done: true,
+                        frame_done,
+                        newest_line_ns: stamp,
                     };
-                    producer.publish(
-                        shown,
-                        RowUpdate {
-                            rows: 0..f.height,
-                            lines: std::mem::take(&mut held_lines),
-                            field_done: true,
-                            frame_done,
-                            newest_line_ns: stamp,
-                        },
-                    );
-                    video_tap.offer(shown);
+                    // The field before this one goes first (only a backlog
+                    // gets here before the plugin is done or late).
+                    vp.show_finished(true, current.dense_patches, &mut producer, &video_tap);
+                    if vp.filter.begin(f, steady) {
+                        vp.waiting = Some(update);
+                    } else {
+                        producer.publish(f, update);
+                        video_tap.offer(f);
+                    }
                 }
             }
             _ => {
-                held_lines = 0;
+                held_lines = held_lines.saturating_add(1);
+                // Only rows this pipeline has written: after a restart the
+                // rest of the picture stays as it was.
+                let from = held_from.map_or(rows.start, |a| a.min(rows.start));
+                if !field_done && producer.whole_fields() {
+                    held_from = Some(from);
+                    continue;
+                }
+                held_from = None;
                 producer.publish(
                     f,
                     RowUpdate {
-                        rows,
-                        lines: 1,
+                        rows: from..rows.end,
+                        lines: std::mem::take(&mut held_lines),
                         field_done,
                         frame_done,
                         newest_line_ns: stamp,
@@ -923,6 +978,7 @@ struct Recorder {
     fifo_polls: Arc<AtomicU64>,
     started_ns: u64,
     path: PathBuf,
+    disk: disk::Watch,
 }
 
 /// One poll of the FX2's AUTOIN loop (firmware/fx2/src/hotloops.asm); a poll
@@ -984,6 +1040,7 @@ fn views_json(st: &State) -> serde_json::Value {
                 "rx": v.rxs,
                 "lost_lines": v.health.lost_lines.load(Ordering::Relaxed),
                 "rebuilds": v.health.rebuilds.load(Ordering::Relaxed),
+                "catchups": v.health.catchups.load(Ordering::Relaxed),
                 "filter": filter,
                 "shed_level": v.health.shed_level.load(Ordering::Relaxed),
                 "sheds": v.health.sheds.load(Ordering::Relaxed),
@@ -1529,6 +1586,7 @@ pub fn run(ctx: BackendContext) {
         }
         if st.recorder.is_some() && now - last_rec_stats >= REC_STATS_NS {
             record_stats(&st);
+            watch_disk(&ctx, &mut st, now);
             last_rec_stats = now;
         }
     }
@@ -1913,6 +1971,10 @@ fn start_recording(ctx: &BackendContext, st: &mut State, folder: &Path) {
         ctx.message(MessageLevel::Error, format!("{}: {e}", folder.display()));
         return;
     }
+    if disk::free_bytes(folder).is_some_and(|b| b <= disk::RESERVE) {
+        ctx.message(MessageLevel::Error, format!("cannot record: the disk of {} is almost full", folder.display()));
+        return;
+    }
     sidecar.context = recording_context(st, live, &video, folder);
     if let Some(c) = wifi_context {
         sidecar.context.insert("wifi_adapter".into(), c);
@@ -1987,9 +2049,32 @@ fn start_recorder(ctx: &BackendContext, st: &mut State, writer: RecordingWriter,
                 fifo_polls,
                 started_ns: now,
                 path,
+                disk: disk::Watch::default(),
             });
         }
         Err(e) => ctx.message(MessageLevel::Error, format!("recorder thread: {e}")),
+    }
+}
+
+/// Once a second while recording: warns when the disk gets full, and ends the
+/// recording while there is still room, instead of losing samples in it.
+fn watch_disk(ctx: &BackendContext, st: &mut State, now: u64) {
+    let Some(rec) = st.recorder.as_mut() else {
+        return;
+    };
+    let Some(free) = rec.path.parent().and_then(disk::free_bytes) else {
+        return;
+    };
+    let elapsed = now.saturating_sub(rec.started_ns) as f64 / 1e9;
+    match rec.disk.check(free, rec.bytes.load(Ordering::Relaxed), elapsed) {
+        disk::Action::Nothing => {}
+        disk::Action::Warn(s) => {
+            ctx.message(MessageLevel::Warning, format!("disk getting full: about {} of recording left", disk::duration(s)));
+        }
+        disk::Action::Stop => {
+            stop_recording(ctx, st);
+            ctx.message(MessageLevel::Warning, "recording stopped: the disk is almost full");
+        }
     }
 }
 
@@ -2392,9 +2477,11 @@ mod tests {
             e
         });
         // The linear filter gets the picture it was fitted on: no repair,
-        // nothing smoothed before it.
+        // nothing smoothed before it, only the streaks of weak lines gone.
+        assert!(!q.streaks.enabled);
         v.preset = VideoPreset::Linear;
         let raw = video_config(&v, VideoStandard::Ntsc);
+        assert!(raw.streaks.enabled);
         assert!(!raw.repair_enabled);
         assert!(!raw.denoise.is_active());
         v.steady_osd = true;
@@ -2534,6 +2621,78 @@ mod tests {
         health
     }
 
+    /// Flat grey fields, each its own level, against a display that comes at
+    /// any moment: how many of its pictures mix two fields.
+    fn mixed_pictures(wake_lines: u32) -> (usize, usize) {
+        use crate::source::UploadStaging;
+        use openvrx_video::encoder::{CompositeEncoder, EncoderConfig};
+        use openvrx_video::testgen::{color_bars, field_info, image_to_field};
+        let std = VideoStandard::Ntsc;
+        let p = std.params();
+        let enc = CompositeEncoder::new(std, EncoderConfig::default());
+        let mut pic = color_bars(p.active_width(), p.frame_height(), 0.75);
+        let settings = Arc::new(Mutex::new(VideoSettings { preset: VideoPreset::Raw, ..VideoSettings::default() }));
+        let ex = FrameExchange::new();
+        ex.set_wake_lines(wake_lines);
+        let (tx, rx) = crossbeam_channel::bounded(LINE_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (producer, stop) = (ex.producer(), Arc::clone(&stop));
+            std::thread::spawn(move || video_loop(rx, settings, producer, stop, Arc::default(), Arc::default()))
+        };
+        let (mut st, mut shown) = (UploadStaging::default(), Vec::new());
+        let (mut mixed, mut taken) = (0, 0);
+        let (w, h) = (p.active_width(), p.frame_height());
+        for seq in 0..24u64 {
+            let level = [0.2, 0.5, 0.8][(seq % 3) as usize];
+            pic.y.fill(level);
+            pic.u.fill(0.0);
+            pic.v.fill(0.0);
+            let (par, fi) = field_info(seq);
+            let f = image_to_field(&pic, std, par, seq);
+            for (k, rec) in enc.encode_field(&f, fi, seq + 1).into_iter().enumerate() {
+                tx.send(rec).unwrap();
+                // Late by another 7 lines every time, 100 lines apart.
+                if (seq as usize * 263 + k) % 107 == 0 {
+                    let t0 = std::time::Instant::now();
+                    while !tx.is_empty() && t0.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    if ex.take(&mut st).is_none() {
+                        continue;
+                    }
+                    shown.resize(h, 0.0f32);
+                    for r in &st.ranges {
+                        for row in r.start as usize..r.end as usize {
+                            shown[row] = st.y[row * w + w / 2].to_f32();
+                        }
+                    }
+                    if seq > 3 {
+                        let mid = &shown[20..h - 20];
+                        let (lo, hi) = mid.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+                        taken += 1;
+                        mixed += (hi - lo > 0.1) as usize;
+                    }
+                }
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        drop(tx);
+        thread.join().unwrap();
+        (mixed, taken)
+    }
+
+    #[test]
+    fn a_late_display_never_shows_two_fields_at_once() {
+        let (mixed, taken) = mixed_pictures(u32::MAX);
+        assert!(taken >= 15, "{taken} pictures");
+        assert_eq!(mixed, 0, "of {taken}");
+        // Row by row (the "every N lines" trigger) they do mix, by design.
+        let (mixed, taken) = mixed_pictures(32);
+        assert!(mixed * 2 > taken, "{mixed} of {taken}");
+    }
+
     #[test]
     fn the_built_in_modes_have_nothing_heavy_to_shed() {
         // Lines arrive far faster than real time: the queue backs up at once.
@@ -2546,7 +2705,9 @@ mod tests {
         use crate::source::UploadStaging;
         use openvrx_video::encoder::{CompositeEncoder, EncoderConfig};
         use openvrx_video::testgen::{color_bars, field_info, image_to_field};
-        let path = "/openvrx-test/probe-filter.so";
+        // Views of one library share a worker: a slow plugin gets its own, not to hold up the tests beside it.
+        let slow = config.get("sleep_ms").is_some();
+        let path = if slow { "/openvrx-test/slow-filter.so" } else { "/openvrx-test/probe-filter.so" };
         openvrx_filter::register_static(path, &openvrx_filter::fixture::TABLE);
         let std = VideoStandard::Ntsc;
         let p = std.params();
@@ -2639,7 +2800,9 @@ mod tests {
 
     #[test]
     fn slow_plugin_falls_back_to_plain_fields() {
-        let (probes, report) = run_plugin_view(serde_json::json!({"mode": "probe", "sleep_ms": 25}), 1.0, 10);
+        // Far past the deadline: a picture that is there when the video thread looks is shown, and on
+        // a busy PC the thread can be away for tens of ms.
+        let (probes, report) = run_plugin_view(serde_json::json!({"mode": "probe", "sleep_ms": 250}), 1.0, 10);
         assert!(probes.is_empty(), "no field can make a 1 ms deadline: {probes:?}");
         assert_eq!(report.shown, 0);
         assert!(report.late > 0 && report.late == report.fields, "{report:?}");

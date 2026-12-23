@@ -311,7 +311,18 @@ dispatch! {
                         acc[i] = h[i].mul_add(v[i], acc[i]);
                     }
                 }
-                ends = (ends.1, acc.iter().sum());
+                // Added in halves: one after the other, every addition waits
+                // for the last, which took longer than the filter itself.
+                let mut half = [0.0f32; W / 2];
+                for i in 0..W / 2 {
+                    half[i] = acc[i] + acc[i + W / 2];
+                }
+                let mut quarter = [0.0f32; W / 4];
+                for i in 0..W / 4 {
+                    quarter[i] = half[i] + half[i + W / 4];
+                }
+                let q = quarter;
+                ends = (ends.1, ((q[0] + q[4]) + (q[1] + q[5])) + ((q[2] + q[6]) + (q[3] + q[7])));
             }
             let m = (SLOW - at).min(n - done);
             let step = (ends.1 - ends.0) / SLOW as f32;
@@ -355,6 +366,9 @@ pub struct Follow {
     phase: f32,
     d1: Vec<f32>,
     w: Vec<f32>,
+    /// Cosine and sine of the last block's mixing angles.
+    cos: Vec<f32>,
+    sin: Vec<f32>,
     /// Tap sets designed so far, by cutoff (f64 bits).
     designs: Vec<(u64, Vec<f32>)>,
 }
@@ -387,6 +401,8 @@ impl Follow {
             phase: 0.0,
             d1: Vec::new(),
             w: Vec::new(),
+            cos: Vec::new(),
+            sin: Vec::new(),
             designs: Vec::new(),
         };
         f.reset();
@@ -399,6 +415,16 @@ impl Follow {
 
     pub fn cutoff_hz(&self) -> f64 {
         self.cutoff_hz
+    }
+
+    /// Cosine and sine of the angles the last block was mixed down by, and
+    /// how many samples they are behind the input.
+    pub fn mixer(&self) -> (&[f32], &[f32]) {
+        (&self.cos, &self.sin)
+    }
+
+    pub fn mixer_delay(&self) -> usize {
+        self.est.delay()
     }
 
     pub fn reset(&mut self) {
@@ -455,7 +481,9 @@ impl Follow {
         self.est.process(&self.d1, &mut self.w);
         self.xr.extend_from_slice(re);
         self.xi.extend_from_slice(im);
-        self.phase = mix_down(&self.xr[..n], &self.xi[..n], &self.w, self.phase, re, im);
+        self.cos.resize(n, 0.0);
+        self.sin.resize(n, 0.0);
+        self.phase = mix_down(&self.xr[..n], &self.xi[..n], &self.w, self.phase, re, im, &mut self.cos, &mut self.sin);
         self.xr.drain(..n);
         self.xi.drain(..n);
         self.fi.process_in_place(re);
@@ -482,11 +510,13 @@ dispatch! {
 dispatch! {
     /// (re, im) = x exp(-j ph), ph the running sum of `w` from `ph0`.
     /// Returns the last phase. Eight samples at a time: a running sum within
-    /// the eight, so only the start phase is carried serially.
-    fn mix_down(xr: &[f32], xi: &[f32], w: &[f32], ph0: f32, re: &mut [f32], im: &mut [f32]) -> f32 {
+    /// the eight, so only the start phase is carried serially. `cos` and
+    /// `sin` receive those of `ph`.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_down(xr: &[f32], xi: &[f32], w: &[f32], ph0: f32, re: &mut [f32], im: &mut [f32], cos: &mut [f32], sin: &mut [f32]) -> f32 {
         use crate::fastmath::{sin_cos, wrap_pi};
         const W: usize = 8;
-        let n = xr.len().min(xi.len()).min(w.len()).min(re.len()).min(im.len());
+        let n = xr.len().min(xi.len()).min(w.len()).min(re.len()).min(im.len()).min(cos.len()).min(sin.len());
         let full = n / W * W;
         let mut ph = ph0;
         for k in (0..full).step_by(W) {
@@ -499,14 +529,18 @@ dispatch! {
             }
             let x: &[f32; W] = xr[k..k + W].try_into().expect("8 lanes");
             let y: &[f32; W] = xi[k..k + W].try_into().expect("8 lanes");
-            let (mut a, mut b) = ([0.0f32; W], [0.0f32; W]);
+            let (mut a, mut b, mut cs, mut sn) = ([0.0f32; W], [0.0f32; W], [0.0f32; W], [0.0f32; W]);
             for l in 0..W {
                 let (s, c) = sin_cos(ph + p[l]);
                 a[l] = x[l] * c + y[l] * s;
                 b[l] = y[l] * c - x[l] * s;
+                cs[l] = c;
+                sn[l] = s;
             }
             re[k..k + W].copy_from_slice(&a);
             im[k..k + W].copy_from_slice(&b);
+            cos[k..k + W].copy_from_slice(&cs);
+            sin[k..k + W].copy_from_slice(&sn);
             ph = wrap_pi(ph + p[W - 1]);
         }
         for k in full..n {
@@ -514,6 +548,7 @@ dispatch! {
             let (s, c) = sin_cos(ph);
             re[k] = xr[k] * c + xi[k] * s;
             im[k] = xi[k] * c - xr[k] * s;
+            (cos[k], sin[k]) = (c, s);
         }
         ph
     }
@@ -585,7 +620,7 @@ mod tests {
         let w = vec![0.01; n];
         time("mix down", &mut |re, im, _| {
             let (x, y) = (re.to_vec(), im.to_vec());
-            mix_down(&x, &y, &w, 0.0, re, im);
+            mix_down(&x, &y, &w, 0.0, re, im, &mut vec![0.0; n], &mut vec![0.0; n]);
         });
     }
 

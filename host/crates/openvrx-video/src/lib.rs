@@ -39,6 +39,7 @@ pub mod metrics;
 pub mod motion;
 pub mod pipeline;
 pub mod repair;
+pub mod streaks;
 pub mod testgen;
 pub mod unsure;
 pub mod util;

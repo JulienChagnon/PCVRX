@@ -30,7 +30,7 @@ pub use lanes::{LaneFormat, LanePreset, SampleFormat};
 pub use num_complex::Complex32;
 pub use quality::{damage, dtype, LineFlags, LineQuality};
 pub use records::{
-    DemodChunk, Field, Frame, FrameMeta, IqChunk, LineRecord, RawBlock, RxId, YuvField, COMBINED,
+    DemodChunk, Field, Frame, FrameMeta, IqChunk, LineRecord, RawBlock, RxId, WeakColour, YuvField, COMBINED,
 };
 pub use standard::{FieldParity, StandardParams, VideoStandard};
 

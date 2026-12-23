@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Offline tools for OpenVRX recordings.
 //!
+//! `openvrx-cli --help` and `openvrx-cli COMMAND --help` list every option;
+//! they are declared in `args.rs`, which refuses any other. The notes below
+//! say what the commands do.
+//!
 //! ```text
 //! openvrx-cli inspect REC [OUT_DIR]           lane activity, I/Q histograms, a sync-free FM strip image
 //! openvrx-cli decode  REC [OUT_DIR] [FRAMES] [--steady-osd] [--dump-lines PATH]
@@ -25,6 +29,8 @@
 //!                                             them as JSON. --live with FRAMES 0 times the whole
 //!                                             recording without saving pictures. --broken-patches: the
 //!                                             look where the plugin is not sure (default dark)
+//! openvrx-cli decode  ... --start S           any of these from S seconds of recorded data on; decoding
+//!                                             begins a second earlier to settle
 //! openvrx-cli phasecal --lanes P --clk D [--c5 PORT] [--seconds S]
 //!                                             sets the C5 sample clock edge to the cleanest of its
 //!                                             three positions, measured through the FX2 (S seconds
@@ -46,10 +52,11 @@
 //!                                             one JSON line: lock, C/N, clipping, frames, PSNR vs ref,
 //!                                             DSP load and stage_ns (defaults: polar, raw; the
 //!                                             reference goes through the same chain)
-//! openvrx-cli timeline REC [--window S] [--demod polar|lut|ls|pll|ekf]
+//! openvrx-cli timeline REC [--window S] [--demod polar|lut|ls|pll|ekf] [--json PATH]
 //!                                             the whole recording in S-second rows (default 0.5):
-//!                                             lock, C/N, clipping, relocks, damaged share, USB gaps
-//! openvrx-cli lines REC OUT.csv [--demod polar|lut|ls|pll|ekf] [--burst]
+//!                                             lock, C/N, clipping, relocks, damaged share, USB gaps;
+//!                                             --json writes the rows for scripts
+//! openvrx-cli lines REC OUT.csv [--demod polar|lut|ls|pll|ekf] [--burst] [--profile F1,F2,...]
 //!                                             one CSV row per line from the DSP: input sample
 //!                                             position, field and line, quality (C/N, noise on the
 //!                                             porch and tip, clicks, power, weight, flags) and the
@@ -61,7 +68,7 @@
 //! ```
 //! REC is any file of a recording (`NAME.openvrx.json`, `NAME.rx0.bin`) or its base path.
 //! A Wi-Fi adapter recording (two antennas as receivers 0 and 1) is decoded with the antennas
-//! combined as in the live app (`feed.rs`); the other commands read receiver 0.
+//! combined as in the live app (`feed.rs`) by every command but `inspect`, which reads receiver 0.
 //! OPENVRX_ANTENNA=a or b decodes one antenna of such a recording alone (diversity comparisons).
 //! OPENVRX_COMBINER=mrc or null picks the two-antenna weights: maximal ratio, or weights that
 //! also null the noise both antennas share.
@@ -77,6 +84,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod args;
 mod feed;
 mod filter;
 mod scan;
@@ -85,7 +93,7 @@ mod scan;
 const LINE_HZ: f64 = 15_734.264;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = args::parse();
     // Commands without a recording argument.
     let live: Option<fn(&[String]) -> Result<(), String>> = match args.first().map(String::as_str) {
         Some("phasecal") => Some(phasecal),
@@ -99,15 +107,8 @@ fn main() {
         }
         return;
     }
-    let (cmd, rec) = match (args.first(), args.get(1)) {
-        (Some(c), Some(r)) => (c.as_str(), r.as_str()),
-        _ => {
-            eprintln!(
-                "usage: openvrx-cli inspect|decode|record|score|timeline|lines|phasecal|scan ... (see the source header)"
-            );
-            std::process::exit(2);
-        }
-    };
+    // `args` has checked them: a command, and its recording or base path.
+    let (cmd, rec) = (args[0].as_str(), args[1].as_str());
     let out = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("openvrx-out"));
     let result = match cmd {
         "inspect" => inspect(rec, &out),
@@ -118,6 +119,7 @@ fn main() {
                     rec,
                     &out,
                     frames,
+                    start_arg(&args)?,
                     opt(&args, "--preset").unwrap_or("low_latency"),
                     !args.iter().any(|a| a == "--no-steady-osd"),
                     f.as_mut(),
@@ -283,8 +285,23 @@ fn walk_frames(
     steady_osd: bool,
     demod: openvrx_dsp::DemodKind,
     preset: &str,
-    mut dump: Option<&mut dyn std::io::Write>,
+    dump: Option<&mut dyn std::io::Write>,
     mut on_frame: impl FnMut(&Frame) -> Result<bool, String>,
+) -> Result<(u64, RxStats), String> {
+    walk_frames_from(rec, feed::Start::default(), steady_osd, demod, preset, dump, |f, _| on_frame(f))
+}
+
+/// As `walk_frames`, from `start` minus its run-in on: `on_frame` also gets
+/// each frame's time (`feed::Clock`) and skips the run-in itself, since a
+/// filter with a memory needs those frames.
+fn walk_frames_from(
+    rec: &Recording,
+    start: feed::Start,
+    steady_osd: bool,
+    demod: openvrx_dsp::DemodKind,
+    preset: &str,
+    mut dump: Option<&mut dyn std::io::Write>,
+    mut on_frame: impl FnMut(&Frame, f64) -> Result<bool, String>,
 ) -> Result<(u64, RxStats), String> {
     let cfg = feed::dsp_config(
         rec,
@@ -295,7 +312,7 @@ fn walk_frames(
         },
     )?;
     let mut dsp = RxDsp::new(0, cfg);
-    let mut r = feed::Feed::open(rec, 1 << 18)?;
+    let (mut r, mut clock) = feed::Feed::open_from(rec, 1 << 18, start)?;
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
     let mut total_lines = 0u64;
@@ -307,6 +324,7 @@ fn walk_frames(
         r.push(&mut dsp, 0, &mut lines);
         for line in lines.drain(..) {
             total_lines += 1;
+            clock.line(&line, &r);
             if let Some(w) = dump.as_mut() {
                 // --dump-lines: u32 sample count, u16 field line, u16 parity
                 // (0 top), u64 field seq, then the samples as f32 (IRE), LE.
@@ -333,7 +351,7 @@ fn walk_frames(
             let Some((_, p)) = pipe.as_mut() else { continue };
             // One receiver: bypass the combiner, whose waits run on host time.
             for f in p.push_combined_line(&line).frames_completed {
-                if !on_frame(&f)? {
+                if !on_frame(&f, clock.field(f.meta.field_seq))? {
                     break 'read;
                 }
             }
@@ -364,7 +382,9 @@ fn decode(
         None => None,
     };
     let dump_w = dump.as_mut().map(|w| w as &mut dyn std::io::Write);
-    let (total_lines, stats) = walk_frames(&rec, steady_osd, openvrx_dsp::DemodKind::Polar, &preset, dump_w, |f| {
+    let start = start_arg(args)?;
+    let demod = openvrx_dsp::DemodKind::Polar;
+    let (total_lines, stats) = walk_frames_from(&rec, start, steady_osd, demod, &preset, dump_w, |f, t| {
         if saved >= frames {
             return Ok(false);
         }
@@ -372,16 +392,27 @@ fn decode(
             Some(fl) => fl.apply(f, steady_osd)?,
             None => f,
         };
+        if t < start.at_s {
+            return Ok(true); // the run-in
+        }
         let img = image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.to_rgba8()).ok_or("frame size")?;
         let name = format!("{}-frame{saved:02}.png", rec.name());
         let path = out.join(&name);
         save_png_atomic(&img, &path)?;
-        println!("saved {} (field {} parity {:?})", path.display(), f.meta.field_seq, f.meta.parity);
+        println!("saved {} (field {} parity {:?}) t={t:.3}", path.display(), f.meta.field_seq, f.meta.parity);
         saved += 1;
         Ok(saved < frames)
     })?;
     println!("{total_lines} lines from the DSP; stats: {stats:?}");
     Ok(())
+}
+
+/// `--start S`, or the beginning.
+fn start_arg(args: &[String]) -> Result<feed::Start, String> {
+    match opt(args, "--start") {
+        Some(_) => feed::Start::at(opt_num(args, "--start", 0.0)?).map_err(|e| format!("--{e}")),
+        None => Ok(feed::Start::default()),
+    }
 }
 
 /// The app's live video path on a recording (DSP-5): the named preset with
@@ -397,6 +428,7 @@ fn decode_live(
     path: &str,
     out: &Path,
     frames: usize,
+    start: feed::Start,
     preset: &str,
     steady_osd: bool,
     mut filter: Option<&mut filter::CliFilter>,
@@ -424,11 +456,12 @@ fn decode_live(
     let word = info.sample_format.lanes.word_bytes.max(1) as u64;
     let ns_per_byte = 1e9 / (info.sample_rate_hz * word as f64);
     let mut dsp = RxDsp::new(0, cfg);
-    let mut r = feed::Feed::open(&rec, BLOCK)?;
+    let (mut r, mut clock) = feed::Feed::open_from(&rec, BLOCK, start)?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
-    let (mut byte, mut saved, mut fields) = (0u64, 0usize, 0u64);
+    let mut byte = (clock.from_s * 1e9 / ns_per_byte).round() as u64;
+    let (mut saved, mut fields) = (0usize, 0u64);
     let log_positions = std::env::var_os("OPENVRX_FRAME_POSITIONS").is_some();
     'read: loop {
         let n = r.read()?;
@@ -454,6 +487,7 @@ fn decode_live(
             }
             let Some((_, p)) = pipe.as_mut() else { continue };
             let src_position = line.src_position;
+            clock.line(&line, &r);
             let o = p.push_line(line);
             let Some(rows) = o.updated_rows else { continue };
             let f = p.current_frame();
@@ -482,7 +516,7 @@ fn decode_live(
                 Some(fl) => fl.apply(f, steady_osd)?,
                 None => f,
             };
-            if saved < frames {
+            if saved < frames && clock.field(f.meta.field_seq) >= start.at_s {
                 let img =
                     image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.to_rgba8()).ok_or("frame size")?;
                 let path = out.join(format!("{}-live{saved:04}.png", rec.name()));
@@ -1180,7 +1214,11 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
     let rec = Recording::open(path).map_err(|e| e.to_string())?;
     let info = rec.receiver(0).map_err(|e| e.to_string())?.clone();
     let byte_rate = info.byte_rate();
-    let win_bytes = ((byte_rate * window) as usize).max(1);
+    // Whole words: an odd window would leave a byte that reads as the end.
+    let word = info.word_bytes().max(1) as usize;
+    let win_bytes = ((byte_rate * window) as usize / word).max(1) * word;
+    // The rows' spacing as read, after that rounding.
+    let window = win_bytes as f64 / byte_rate;
 
     let mut gap_ms: BTreeMap<u64, f64> = BTreeMap::new();
     // Estimated ms of samples dropped at the FX2 pins (fifo_full events).
@@ -1213,7 +1251,8 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
     let mut pipe: Option<(openvrx_core::VideoStandard, VideoPipeline)> = None;
     let mut lines: Vec<LineRecord> = Vec::new();
     let mut relocks_before = 0u64;
-    println!("    t_s  lock       cn_db  clip%  relocks  damaged%  frames  gap_ms  fifo_ms");
+    let mut rows: Vec<TimelineRow> = Vec::new();
+    println!("    t_s  lock      cn_db  clip%  relocks  damaged%  frames  gap_ms  fifo_ms");
     for w in 0u64.. {
         let (mut damaged, mut pixels, mut frames, mut left, mut eof) = (0u64, 0u64, 0u32, win_bytes, false);
         while left > 0 {
@@ -1246,7 +1285,9 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
         let dmg = if pixels > 0 { format!("{:8.1}", 100.0 * damaged as f64 / pixels as f64) } else { "       -".into() };
         let gap = gap_ms.get(&w).map_or("      -".to_string(), |ms| format!("{ms:7.0}"));
         let fifo = fifo_ms.get(&w).map_or("      -".to_string(), |ms| format!("{ms:7.2}"));
-        println!(
+        use std::io::Write;
+        let shown = writeln!(
+            std::io::stdout(),
             "{:7.2}  {:<9}  {:5.1}  {:5.1}  {:7}  {dmg}  {frames:6}  {gap}  {fifo}",
             w as f64 * window,
             format!("{:?}", s.lock),
@@ -1254,12 +1295,53 @@ fn timeline(path: &str, args: &[String]) -> Result<(), String> {
             s.clip_pct,
             s.relocks - relocks_before
         );
+        // `timeline REC | head` closes the pipe: go on only for the JSON.
+        if shown.is_err() && opt(args, "--json").is_none() {
+            return Ok(());
+        }
+        rows.push(TimelineRow {
+            t_s: w as f64 * window,
+            lock: format!("{:?}", s.lock).to_lowercase(),
+            cn_db: s.cn_db as f64,
+            clip_pct: s.clip_pct as f64,
+            relocks: s.relocks - relocks_before,
+            damaged_pct: (pixels > 0).then(|| 100.0 * damaged as f64 / pixels as f64),
+            frames,
+            usb_gap_ms: gap_ms.get(&w).copied().unwrap_or(0.0),
+            fifo_lost_ms: fifo_ms.get(&w).copied().unwrap_or(0.0),
+        });
         relocks_before = s.relocks;
         if eof {
             break;
         }
     }
+    if let Some(json) = opt(args, "--json") {
+        let doc = serde_json::json!({
+            "format": "openvrx-timeline",
+            "version": 1,
+            "recording": rec.name(),
+            "duration_s": rec.rx_bytes(0).map_err(|e| e.to_string())? as f64 / byte_rate,
+            "window_s": window,
+            "demod": demod.name(),
+            "rows": rows,
+        });
+        std::fs::write(json, format!("{doc}\n")).map_err(|e| format!("{json}: {e}"))?;
+    }
     Ok(())
+}
+
+/// One window of `timeline --json`; the keys are described in docs/USAGE.md.
+#[derive(serde::Serialize)]
+struct TimelineRow {
+    t_s: f64,
+    lock: String,
+    cn_db: f64,
+    clip_pct: f64,
+    relocks: u64,
+    damaged_pct: Option<f64>,
+    frames: u32,
+    usb_gap_ms: f64,
+    fifo_lost_ms: f64,
 }
 
 #[cfg(test)]

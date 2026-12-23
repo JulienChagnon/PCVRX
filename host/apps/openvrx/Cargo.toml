@@ -30,6 +30,13 @@ pollster = "1"
 png = "0.18"
 log = "0.4"
 
+# Free space on the recording disk; both are in the build already.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # The test plugin linked in, for the plugin preset's tests.
 openvrx-filter = { path = "../../crates/openvrx-filter", features = ["fixture"] }

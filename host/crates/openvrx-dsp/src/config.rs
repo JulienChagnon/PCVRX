@@ -344,12 +344,25 @@ pub struct SyncConfig {
     pub coast_lines: u32,
     /// Consecutive consistent off-prediction pulses that force a relock.
     pub relock_pulses: u32,
+    /// When one of those lines is weaker than `relock_cn_db`, this many
+    /// agreeing pulses among twice as many lines instead: noise makes a few
+    /// pulses in a row agree by chance, and the picture jumped sideways for
+    /// a band of lines although the flywheel was right all along.
+    pub relock_pulses_weak: u32,
+    /// Envelope C/N (dB) under which a line counts as weak for a relock.
+    pub relock_cn_db: f32,
     /// Flywheel timing process noise, input samples RMS per line.
     pub phase_noise: f32,
     /// Flywheel period process noise, input samples RMS per line.
     pub period_noise: f32,
     /// Level tracker process noise, IRE RMS per line (blanking).
     pub level_noise_ire: f32,
+    /// Lines with an envelope C/N (dB) under this do not move the tracked
+    /// levels: noise pulls their readings toward the middle of the band.
+    /// In a deep fade the black level rose with them and the picture went
+    /// black. Higher values cost in lighter fades, where most readings are
+    /// still good.
+    pub level_cn_db: f32,
     /// Search window around the prediction (us).
     pub window_us: f32,
     /// Smallest gate (us) for accepting a pulse as a timing measurement; the
@@ -447,9 +460,12 @@ impl Default for SyncConfig {
         SyncConfig {
             coast_lines: 400,
             relock_pulses: 3,
+            relock_pulses_weak: 12,
+            relock_cn_db: 6.0,
             phase_noise: 0.004,
             period_noise: 0.0005,
             level_noise_ire: 0.15,
+            level_cn_db: -4.0,
             window_us: 1.6,
             gate_min_us: 0.4,
             follow_edge_us: 1.5,
@@ -563,6 +579,10 @@ pub struct RxDspConfig {
     pub video_lpf: VideoLpfConfig,
     /// Supply separate colour samples for adaptive 40 MS/s reception.
     pub split_chroma: bool,
+    /// Read the colour of weak NTSC signals from the I/Q (see
+    /// [`crate::subcarrier`]). Needs `channel_filter.follow_hz` at 40 MS/s,
+    /// without which it does nothing.
+    pub weak_colour: bool,
     pub sync: SyncConfig,
     pub resampler: ResamplerConfig,
     pub spectrum: SpectrumConfig,
@@ -596,6 +616,7 @@ impl Default for RxDspConfig {
             deemphasis: DeemphasisConfig::default(),
             video_lpf: VideoLpfConfig::default(),
             split_chroma: false,
+            weak_colour: true,
             sync: SyncConfig::default(),
             resampler: ResamplerConfig::default(),
             spectrum: SpectrumConfig::default(),

@@ -667,6 +667,7 @@ impl Combiner {
             samples: out,
             // A single receiver's auxiliary signal cannot represent a blend.
             chroma_input: None,
+            weak_colour: None,
             damage: dout,
             quality: q,
             src_position: base.src_position,

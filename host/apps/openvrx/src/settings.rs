@@ -332,7 +332,7 @@ impl Default for DisplaySettings {
             osd_layout: OsdLayout::Full,
             ui_scale: 1.0,
             osd_refresh_hz: 15.0,
-            row_strip: true,
+            row_strip: false,
             damage_overlay: false,
             layout: ViewLayout::Single,
             gpu: GpuPreference::LowPower,
@@ -391,7 +391,8 @@ pub enum VideoPreset {
     /// Nothing but demodulation, sync, blend and bob: the honest picture,
     /// and the fastest.
     Raw,
-    /// The raw pipeline, then the fitted linear filter on the display's GPU
+    /// The raw pipeline without the thin streaks of weak lines
+    /// (`openvrx_video::streaks`), then the fitted linear filter on the GPU
     /// (`live_filter.rs`): causal, no added latency. Settings saved with one
     /// of the older modes load as this one.
     #[default]
@@ -416,10 +417,14 @@ impl VideoPreset {
     }
 
     /// Name of the `openvrx_video::VideoConfig::preset` it runs: the linear
-    /// filter was fitted on the raw pipeline's pictures; a plugin runs raw
-    /// until its info names another one.
+    /// filter was fitted on the raw pipeline's pictures and gets them
+    /// without the thin streaks of weak lines; a plugin runs raw until its
+    /// info names another one.
     pub fn pipeline_name(self) -> &'static str {
-        "raw"
+        match self {
+            VideoPreset::Linear => "linear",
+            VideoPreset::Raw | VideoPreset::Plugin => "raw",
+        }
     }
 
     /// The linear filter runs on the GPU after the pipeline.

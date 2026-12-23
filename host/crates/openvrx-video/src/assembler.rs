@@ -15,6 +15,10 @@ use openvrx_core::{Field, FieldParity, LineRecord, VideoStandard};
 pub struct PushResult {
     /// Fields finished by this push, oldest first (normally zero or one).
     pub completed: Vec<Field>,
+    /// For each of them, whether it has too little of the picture to show
+    /// (`FieldAssembler::last_is_stub`). One line can complete two fields:
+    /// the one before it, and its own when it is the last line.
+    pub stubs: Vec<bool>,
     /// The line was stored in the current field (field line index).
     pub stored: Option<usize>,
 }
@@ -37,6 +41,8 @@ pub struct FieldAssembler {
     high_water: usize,
     /// (seq, parity) of the last completed field.
     last_done: Option<(u64, FieldParity)>,
+    /// Lines of the picture (blanking left out) received in that field.
+    last_picture_lines: usize,
     stats: AssemblerStats,
     /// A finished field handed back for reuse (avoids a fresh allocation,
     /// and its page faults, for every field).
@@ -51,6 +57,7 @@ impl FieldAssembler {
             received: Vec::new(),
             high_water: 0,
             last_done: None,
+            last_picture_lines: 0,
             stats: AssemblerStats::default(),
             spare: None,
         }
@@ -77,6 +84,7 @@ impl FieldAssembler {
         f.lines = lines;
         f.chroma_input.clear();
         f.burst_only.clear();
+        f.weak_colour.clear();
         f.video.clear();
         f.video.resize(n, 0.0);
         f.damage.clear();
@@ -141,6 +149,7 @@ impl FieldAssembler {
             }
             if let Some(f) = self.finish() {
                 res.completed.push(f);
+                res.stubs.push(self.last_is_stub());
             }
             self.current = Some(self.new_field(rec.field_seq, rec.parity));
             self.received.clear();
@@ -168,6 +177,7 @@ impl FieldAssembler {
         if k + 1 == field.lines {
             if let Some(f) = self.finish() {
                 res.completed.push(f);
+                res.stubs.push(self.last_is_stub());
             }
         }
         res
@@ -181,7 +191,30 @@ impl FieldAssembler {
         self.stats.fields += 1;
         self.last_done = Some((f.seq, f.parity));
         self.high_water = 0;
+        let p = self.standard.params();
+        let first = p.first_active_field_line(f.parity);
+        self.last_picture_lines = self
+            .received
+            .iter()
+            .skip(first)
+            .take(p.active_lines_per_field as usize)
+            .filter(|&&r| r)
+            .count();
         Some(f)
+    }
+
+    /// Whether the last completed field has too little of the picture to
+    /// show. A receiver that corrects its line counter after a dip starts a
+    /// field and leaves it a few lines later: none of the picture is in it.
+    pub fn last_is_stub(&self) -> bool {
+        self.last_picture_lines * 4 < self.standard.params().active_lines_per_field as usize
+    }
+
+    /// Whether most of the field so far is lost lines, as after a jump of the
+    /// line counter to near its end: not worth streaming yet.
+    pub fn mostly_lost(&self) -> bool {
+        let got = self.received[..self.high_water].iter().filter(|&&r| r).count();
+        got * 4 < self.high_water
     }
 
     /// Drops any partial field and history.
@@ -210,6 +243,7 @@ mod tests {
             frame_line: p.frame_line(parity, line as usize),
             samples: vec![v; p.samples_per_line],
             chroma_input: None,
+            weak_colour: None,
             damage: vec![0; p.samples_per_line],
             quality: LineQuality::UNKNOWN,
             src_position: 0.0,

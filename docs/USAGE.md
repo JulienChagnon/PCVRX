@@ -32,6 +32,13 @@ one-time setup in `host/wsdr/README.md`):
 Then pick Signal source: Wi-Fi adapter in the Esc menu. Here `--mhz` tunes
 the adapter; `--lanes`, `--clk` and `--control` are for the C5 and FX2 only.
 
+On weak NTSC signals the T3U path reads the colour straight from the I/Q,
+because the filters that keep the picture watchable remove it from the
+video. This is on by default at 40 MS/s and does nothing on strong signals.
+Set `OPENVRX_WEAK_COLOUR=0` before launch to compare without it (for CLI
+replay, `"weak_colour": false` in `OPENVRX_DSP_JSON`). PAL and the C5 are not
+covered.
+
 For the T3U at 40 MS/s, set `OPENVRX_SPLIT_CHROMA=1` in the environment
 before launch to try separate colour recovery. It is experimental and off
 by default. Unset it to return to normal operation. For CLI replay, add
@@ -70,7 +77,7 @@ its own power with the settings it saved, so tell the app what those are:
 | Tab | open/close the settings panel (receivers, video, recording, display) |
 | O | OSD on/off |
 | Left / Right | previous / next picture mode |
-| R | start/stop recording |
+| R | start/stop recording (about 160 MB/s with the Wi-Fi adapter; warns at about 5 and 1 min of disk space left, and stops with 2 GB free) |
 | M | start/stop video recording (MP4 of view 1, needs ffmpeg) |
 | B | the recordings page: play videos, run tools on a recording |
 | K | patches too broken to repair: solid dark, speckle or smooth grey |
@@ -145,7 +152,24 @@ a relative path with a slash is taken from the JSON file's real folder
 Windows; `"low_priority": false` turns it off). Their output shows in the
 jobs strip at the bottom of the page, with a progress bar when the tool
 prints a percentage; Stop ends one, a finished one's Play opens its output.
+A tool may also write a folder (an `output_suffix` without an extension);
+the button is then Open and shows it in the file manager.
 Closing the app stops running tools.
+
+Under the player a graph shows the signal over the recording: the line is
+C/N (0 to 30 dB, the thin horizontal line is 10 dB, about where the picture
+starts to break up) and the red bars are the share of lines whose sync pulse
+was not found. Orange marks along the top are the PC's own trouble, whatever
+the signal was: the video thread fell behind and started anew, lines or
+samples were lost on the way, or blocks were missed by the recording. A black
+bar under such a mark is the computer's, one over red bars the radio's.
+Click or drag in the graph to go to a moment; hover for the numbers.
+It comes from what the app logs once a second while it records, so a fade
+shorter than that may not show, and recordings without that log (made by
+`openvrx-cli record`, or before the app logged it) have no graph. A video
+whose length does not match the recording has none either, except the app's
+own `NAME.mp4`: where such a video begins is not known, and the graph would
+point at the wrong moments.
 
 Picture modes (the arrow keys, Esc menu or Tab, video):
 
@@ -154,7 +178,9 @@ Picture modes (the arrow keys, Esc menu or Tab, video):
 - Linear (`linear`, the default): a fitted linear denoise filter on whatever
   GPU draws the window. It reads only the current and the two previous
   fields, so it adds no delay; the app picks the filter that matches the
-  steady OSD setting (I).
+  steady OSD setting (I). On weak lines it first removes thin black and white
+  streaks that are in neither the lines around them nor the previous picture;
+  breakup that lasts longer than that stays visible.
 - GPU model (`plugin`): a model loaded as a filter plugin library
   (`--plugin`, or `video.plugin_path` in the settings file).
 
@@ -212,16 +238,80 @@ Wiring tables: `docs/HARDWARE.md`. Board pinouts: `docs/PINOUTS.md`.
     openvrx-cli decode  REC [OUT_DIR] [FRAMES]   decoded frames as PNG
     openvrx-cli record  OUT_BASE --lanes 4x4top --clk 9 [--seconds 5] [--mhz 5880] [--gain 56]
     openvrx-cli score   REC [--ref REC] [--frames 30] [--skip 10]
-    openvrx-cli timeline REC [--window S]         the whole recording in rows of S seconds
+    openvrx-cli timeline REC [--window S] [--json PATH]   the whole recording in rows of S seconds
     openvrx-cli lines   REC OUT.csv [--demod polar|lut|ls|pll|ekf] [--burst]
     openvrx-cli phasecal --lanes P --clk D        cleanest C5 sample clock edge (needs the C5 console)
     openvrx-cli scan    --lanes P --clk D         band scan, names the transmitters (needs the C5 console)
+    openvrx-cli completions SHELL                 shell completion script (bash, zsh, fish, powershell)
 
-Every option is listed in the header of `host/apps/openvrx-cli/src/main.rs`.
+`openvrx-cli --help` lists the commands and `openvrx-cli COMMAND --help`
+every option of one. An option that does not exist is an error (exit code
+2), so a typing mistake never runs with the default instead.
+
+For Tab completion in bash (once; start a new shell after it):
+
+    mkdir -p ~/.local/share/bash-completion/completions
+    openvrx-cli completions bash > ~/.local/share/bash-completion/completions/openvrx-cli
+
 `record` captures FX2-only without the app window; `score` prints one JSON
 line (lock, C/N, clipping, frames, PSNR against a reference recording).
 Attenuation sweeps built on them: `docs/BENCH.md`. Decoded frames and
 recordings stay local.
+
+### Decoder settings for a Wi-Fi adapter recording
+
+Every command decodes such a recording with the settings the live app uses
+for the adapter (both take them from `openvrx_dsp::twopath`). Before
+2026-12-23 the tools left them out, so their pictures and numbers differed
+from the app's; `OPENVRX_ADAPTER_DSP=plain` gives the old behaviour, to
+repeat an older result. `OPENVRX_DSP_JSON` is merged last and wins over both.
+Recordings of the C5 receiver are not affected.
+
+### Looking at one moment of a recording
+
+`timeline` finds the moment and `decode --start` goes there:
+
+    openvrx-cli timeline REC --window 1
+    openvrx-cli decode REC OUT_DIR 8 --start 42.5
+
+`--start` is in seconds, the same scale as the `t_s` column. Both count
+recorded data: the position in the file over its data rate. Samples lost
+before they reached the file do not count, so a time always leads back to
+the same bytes, but it can run a little behind the clock of the flight.
+Each saved field is printed with its own time (`t=42.513`).
+
+Decoding begins one second before `--start` and those fields are not saved.
+The decoder needs that time to find the sync and settle its levels and its
+colour, and a filter plugin to fill its memory. A picture can still differ a
+little from the same field in a decode of the whole file, whose decoder has
+a longer history; for exact comparisons decode both from the same `--start`.
+The field numbers printed also count from there.
+
+### The timeline as JSON
+
+`timeline REC --json PATH` prints the table and writes the same rows for
+scripts:
+
+```json
+{ "format": "openvrx-timeline", "version": 1, "recording": "NAME",
+  "duration_s": 60.2, "window_s": 0.5, "demod": "polar",
+  "rows": [ { "t_s": 0.0, "lock": "locked", "cn_db": 21.4, "clip_pct": 0.0,
+              "relocks": 0, "damaged_pct": 1.2, "frames": 30,
+              "usb_gap_ms": 0.0, "fifo_lost_ms": 0.0 } ] }
+```
+
+| Key | Meaning |
+|---|---|
+| `t_s` | start of the row, in seconds of recorded data |
+| `lock` | sync state at the end of the row: `searching`, `locked` or `coasting` |
+| `cn_db`, `clip_pct` | C/N estimate and share of clipped samples at the end of the row |
+| `relocks` | times the sync was found anew during the row |
+| `damaged_pct` | share of picture samples the decoder marked as damaged, null when the row finished no field |
+| `frames` | fields finished in the row |
+| `usb_gap_ms` | recording time lost to USB gaps in the row |
+| `fifo_lost_ms` | estimated time lost in the FX2's FIFO (C5 receiver only) |
+
+A number the decoder has no value for is null.
 
 ### Measuring the colour burst
 

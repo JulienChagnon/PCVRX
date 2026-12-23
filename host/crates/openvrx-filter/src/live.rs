@@ -15,7 +15,10 @@
 //!
 //! The caller is the view's video thread, which publishes whatever this
 //! says to show; it is never held longer than the deadline, and a stuck
-//! plugin only makes every field late.
+//! plugin only makes every field late. `begin` and `finish` split the call,
+//! so the live view decodes the next field's lines while the plugin works:
+//! waiting on this thread added the plugin's time to the decoder's, which
+//! together passed one field time on weak signals.
 
 use crate::field::Feed;
 use crate::stats::TimingSummary;
@@ -40,10 +43,41 @@ pub struct LiveFilter {
     out: Frame,
     /// The plugin's confidence for `out`.
     conf: Vec<f32>,
+    /// The field the plugin works on as it came, its index and its deadline.
+    src: Frame,
+    running: Option<(u64, Instant)>,
     fields: u64,
     shown: u64,
     late: u64,
     not_written: u64,
+}
+
+/// What became of the field given to [`LiveFilter::begin`].
+pub enum Finished<'a> {
+    /// Still working, and the deadline has not passed.
+    Running,
+    /// In time: the plugin's picture (open for the caller to finish), its
+    /// confidence (0..1 per sample, see the ABI's `out_conf`), and the field.
+    Filtered {
+        out: &'a mut Frame,
+        conf: &'a [f32],
+        field: &'a Frame,
+    },
+    /// Late, failed or left unwritten: the field as it came.
+    Plain(&'a Frame),
+}
+
+/// `clone_from` that keeps the buffers.
+fn copy_frame(from: &Frame, to: &mut Frame) {
+    to.width = from.width;
+    to.height = from.height;
+    to.y.clone_from(&from.y);
+    to.u.clone_from(&from.u);
+    to.v.clone_from(&from.v);
+    to.damage.clone_from(&from.damage);
+    to.row_source.clone_from(&from.row_source);
+    to.row_quality.clone_from(&from.row_quality);
+    to.meta.clone_from(&from.meta);
 }
 
 /// State of a view's plugin for the OSD and logs.
@@ -144,6 +178,8 @@ impl LiveFilter {
             deadline: deadline(deadline_ms),
             out: Frame::new(1, 1),
             conf: Vec::new(),
+            src: Frame::new(1, 1),
+            running: None,
             fields: 0,
             shown: 0,
             late: 0,
@@ -189,38 +225,81 @@ impl LiveFilter {
     /// `field` with the plugin's confidence (0..1 per sample, see the ABI's
     /// `out_conf`), and the picture open for the caller to finish.
     pub fn field_conf(&mut self, frame: &Frame, steady: bool) -> Option<(&mut Frame, &[f32])> {
-        let info = self.instance.info()?;
+        if !self.begin(frame, steady) {
+            return None;
+        }
+        match self.finish(true) {
+            Finished::Filtered { out, conf, .. } => Some((out, conf)),
+            Finished::Plain(_) | Finished::Running => None,
+        }
+    }
+
+    /// Hands one complete field to the plugin and returns at once, so the
+    /// caller can work on the next field meanwhile: true when the plugin
+    /// started on it ([`finish`](Self::finish) gives the picture), false to
+    /// show `frame` now. A field still running is given up (finish it first).
+    pub fn begin(&mut self, frame: &Frame, steady: bool) -> bool {
+        self.running = None;
+        let Some(info) = self.instance.info() else {
+            return false;
+        };
         let meta = self.feed.next(frame, steady);
         let mut job = self.instance.buffer();
         job.fill(frame, meta, &info.aux);
         self.fields += 1;
         match self.instance.submit(job) {
-            Submit::Started => match self.instance.wait(meta.index, Instant::now() + self.deadline) {
-                Some((mut job, Outcome::Written)) => {
-                    job.take_output(frame, &mut self.out);
-                    std::mem::swap(&mut job.conf, &mut self.conf);
-                    self.instance.recycle(job);
-                    self.shown += 1;
-                    Some((&mut self.out, &self.conf))
-                }
-                Some((job, outcome)) => {
-                    if outcome == Outcome::NotWritten {
-                        self.not_written += 1;
-                    }
-                    self.instance.recycle(job);
-                    None
-                }
-                None => {
-                    self.late += 1;
-                    None
-                }
-            },
+            Submit::Started => {
+                self.running = Some((meta.index, Instant::now() + self.deadline));
+                copy_frame(frame, &mut self.src);
+                true
+            }
             Submit::Queued { .. } => {
                 self.late += 1;
-                None
+                false
             }
-            Submit::NotReady => None,
+            Submit::NotReady => false,
         }
+    }
+
+    /// True between `begin` and the `finish` that gives its picture.
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The picture of the field given to `begin`. With `wait` the caller is
+    /// held until it is there or the deadline passes; without, `Running`
+    /// says to ask again.
+    pub fn finish(&mut self, wait: bool) -> Finished<'_> {
+        let Some((index, end)) = self.running else {
+            return Finished::Plain(&self.src);
+        };
+        let now = Instant::now();
+        let done = self.instance.wait(index, if wait { end } else { now });
+        if done.is_none() && !wait && now < end && self.instance.info().is_some() {
+            return Finished::Running;
+        }
+        self.running = None;
+        match done {
+            Some((mut job, Outcome::Written)) => {
+                job.take_output(&self.src, &mut self.out);
+                std::mem::swap(&mut job.conf, &mut self.conf);
+                self.instance.recycle(job);
+                self.shown += 1;
+                return Finished::Filtered {
+                    out: &mut self.out,
+                    conf: &self.conf,
+                    field: &self.src,
+                };
+            }
+            Some((job, outcome)) => {
+                if outcome == Outcome::NotWritten {
+                    self.not_written += 1;
+                }
+                self.instance.recycle(job);
+            }
+            None => self.late += 1,
+        }
+        Finished::Plain(&self.src)
     }
 
     pub fn report(&self) -> FilterReport {

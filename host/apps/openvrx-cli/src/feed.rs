@@ -7,7 +7,7 @@
 //! through `read` and hand each one to the DSP with `push`.
 
 use openvrx_core::{Complex32, LineRecord};
-use openvrx_dsp::twopath::{adapter_dsp_config, Shift, TwoPath, TwoPathConfig};
+use openvrx_dsp::twopath::{adapter_dsp_config, live_adapter_dsp_config, Shift, TwoPath, TwoPathConfig};
 use openvrx_dsp::{RxDsp, RxDspConfig};
 use openvrx_format::{EventKind, RawReader, Recording};
 use openvrx_hw::wsdr::rec;
@@ -18,7 +18,8 @@ pub fn is_adapter(r: &Recording) -> bool {
 }
 
 /// `base` with the recording's sample format (and, for the adapter, its
-/// polarity and stream settings).
+/// polarity and the live app's settings for it). OPENVRX_DSP_JSON is merged
+/// last and wins.
 pub fn dsp_config(r: &Recording, base: RxDspConfig) -> Result<RxDspConfig, String> {
     let c = dsp_config_inner(r, base)?;
     json_patch(c)
@@ -57,10 +58,71 @@ fn dsp_config_inner(r: &Recording, mut base: RxDspConfig) -> Result<RxDspConfig,
             .and_then(|c| c.get("invert"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        return Ok(adapter_dsp_config(&base, info.sample_rate_hz, invert));
+        // OPENVRX_ADAPTER_DSP=live|plain: the live app's settings for the
+        // adapter, or only its sample format (what these tools did before
+        // 2026-12-23), to repeat older results.
+        let plain = match std::env::var("OPENVRX_ADAPTER_DSP").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("live") => false,
+            Ok("plain") => true,
+            other => return Err(format!("OPENVRX_ADAPTER_DSP: live or plain, not {other:?}")),
+        };
+        let of = if plain { adapter_dsp_config } else { live_adapter_dsp_config };
+        return Ok(of(&base, info.sample_rate_hz, invert));
     }
     base.sample_format = info.sample_format.clone();
     Ok(base)
+}
+
+/// Where a decode begins: at `at_s` seconds of recorded data, with the
+/// decoder started `run_in_s` earlier so that it has settled by then.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Start {
+    pub at_s: f64,
+    pub run_in_s: f64,
+}
+
+impl Start {
+    /// Enough for sync, levels, colour and the filters' memory to settle.
+    pub const RUN_IN_S: f64 = 1.0;
+
+    /// From `s` seconds on, with the usual run-in.
+    pub fn at(s: f64) -> Result<Start, String> {
+        if !(s.is_finite() && s >= 0.0) {
+            return Err(format!("start {s}: seconds from the start of the recording, 0 or more"));
+        }
+        Ok(Start { at_s: s, run_in_s: Start::RUN_IN_S })
+    }
+}
+
+/// Times of decoded lines and fields in seconds of recorded data: the place
+/// in receiver 0's file over its data rate. Samples lost before they reached
+/// the file do not count, so a time always finds its bytes again.
+pub struct Clock {
+    /// Where the feed began.
+    pub from_s: f64,
+    fs: f64,
+    /// Newest fields: number, time of the first line seen.
+    fields: std::collections::VecDeque<(u64, f64)>,
+}
+
+impl Clock {
+    pub fn line(&mut self, l: &LineRecord, feed: &Feed) -> f64 {
+        let t = self.from_s + (l.src_position - feed.lost_samples() as f64) / self.fs;
+        if self.fields.back().is_none_or(|f| f.0 != l.field_seq) {
+            // More than any filter or deinterlacer holds back.
+            if self.fields.len() == 16 {
+                self.fields.pop_front();
+            }
+            self.fields.push_back((l.field_seq, t));
+        }
+        t
+    }
+
+    /// Start of field `seq` (`Frame::meta.field_seq`), one of the newest.
+    pub fn field(&self, seq: u64) -> f64 {
+        let f = self.fields.iter().rev().find(|f| f.0 == seq).or(self.fields.back());
+        f.map_or(self.from_s, |f| f.1)
+    }
 }
 
 pub struct Feed(Kind);
@@ -96,6 +158,8 @@ struct Adapter {
     out: Vec<Complex32>,
     /// Samples lost before the chunk in hand.
     gap: u64,
+    /// Samples lost in all the chunks handed on.
+    lost: u64,
 }
 
 /// Reads `buf.len()` bytes unless the file ends first.
@@ -187,7 +251,44 @@ impl Feed {
             iq: [Vec::new(), Vec::new()],
             out: Vec::new(),
             gap: 0,
+            lost: 0,
         }))))
+    }
+
+    /// As `open`, ready to read at `start` minus its run-in, with the clock
+    /// for the lines that come out.
+    pub fn open_from(r: &Recording, block: usize, start: Start) -> Result<(Feed, Clock), String> {
+        let info = r.receiver(0).map_err(|e| e.to_string())?;
+        let rate = info.byte_rate();
+        let length = r.rx_bytes(0).map_err(|e| e.to_string())? as f64 / rate;
+        if start.at_s > 0.0 && start.at_s >= length {
+            return Err(format!("start {} s: the recording is {length:.2} s long", start.at_s));
+        }
+        let mut feed = Feed::open(r, block)?;
+        let from = (start.at_s - start.run_in_s).max(0.0);
+        let at = if from > 0.0 { feed.seek((from * rate) as u64)? } else { 0 };
+        let fs = rate / info.word_bytes().max(1) as f64;
+        Ok((feed, Clock { from_s: at as f64 / rate, fs, fields: Default::default() }))
+    }
+
+    /// Goes to byte `at` of receiver 0 (rounded down to a whole word, at most
+    /// the end) before the first `read`; returns where it is. The gains and
+    /// the channel shift logged before it are in force there; gaps before it
+    /// are not reported.
+    pub fn seek(&mut self, at: u64) -> Result<u64, String> {
+        match &mut self.0 {
+            Kind::Raw { r, .. } => r.seek_byte(at).map_err(|e| e.to_string()),
+            Kind::Adapter(a) => a.seek(at),
+        }
+    }
+
+    /// Samples reported to the DSP as lost so far: its line positions count
+    /// them, the file does not hold them.
+    pub fn lost_samples(&self) -> u64 {
+        match &self.0 {
+            Kind::Raw { .. } => 0,
+            Kind::Adapter(a) => a.lost,
+        }
     }
 
     /// Reads the next chunk. Returns the bytes of receiver 0 it covers (0 at
@@ -215,6 +316,7 @@ impl Feed {
             Kind::Adapter(a) => {
                 if a.gap > 0 {
                     dsp.mark_gap(a.gap);
+                    a.lost += a.gap;
                     a.gap = 0;
                 }
                 dsp.push_iq(&a.out, host_ns, lines);
@@ -224,6 +326,24 @@ impl Feed {
 }
 
 impl Adapter {
+    fn seek(&mut self, at: u64) -> Result<u64, String> {
+        let at = at.min(self.len) & !1;
+        for r in &mut self.readers {
+            r.seek_byte(at).map_err(|e| e.to_string())?;
+        }
+        self.pos = at;
+        // The state at `at`; what is logged on that very byte is left to `read`.
+        self.next_mark = self.marks.partition_point(|m| m.0 < at);
+        for (_, m) in &self.marks[..self.next_mark] {
+            match *m {
+                Mark::Gain(k, g) => self.gain[k] = g,
+                Mark::Shift(h) => self.shift_hz = h,
+                Mark::Gap(_) => {}
+            }
+        }
+        Ok(at)
+    }
+
     fn read(&mut self, max: usize) -> Result<usize, String> {
         // What starts here: gains, shift, a gap before this byte.
         while let Some((at, m)) = self.marks.get(self.next_mark) {
@@ -402,6 +522,74 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
         assert!(cn[1] > cn[0] + 1.0, "combined {} vs A {}", cn[1], cn[0]);
+    }
+
+    /// An adapter recording gets the live app's decoder settings, one of a
+    /// C5 receiver only its sample format, at the same rate.
+    #[test]
+    fn decoder_settings_go_by_the_recording() {
+        let dir = std::env::temp_dir().join(format!("openvrx-feed-config-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = |board: &str| {
+            let mut i = ReceiverInfo::new(0, SampleFormat::from_preset(LanePreset::I8Q8, 6));
+            i.board = board.into();
+            let w = RecordingWriter::create(
+                &dir.join(format!("c-{}", board.len())),
+                Sidecar::new(RecordingSource::Hardware, vec![i]),
+                WriterOptions::default(),
+            )
+            .unwrap();
+            let path = w.paths().sidecar();
+            w.close().unwrap();
+            dsp_config(&Recording::open(&path).unwrap(), RxDspConfig::default()).unwrap()
+        };
+        let (adapter, c5) = (config(rec::BOARD[0]), config("xiao"));
+        std::fs::remove_dir_all(&dir).ok();
+        let base = RxDspConfig::default();
+        assert_eq!(adapter, live_adapter_dsp_config(&base, 40e6, false));
+        assert_ne!(adapter.channel_filter, base.channel_filter);
+        assert_eq!(c5, RxDspConfig { sample_format: SampleFormat::from_preset(LanePreset::I8Q8, 6), ..base });
+    }
+
+    /// Decoding from the middle: the gain, scale and shift in force there are
+    /// found again, a gap before it does not move the times, and the fields
+    /// carry the times of a decode from the start.
+    #[test]
+    fn adapter_recordings_decode_from_the_middle() {
+        let dir = std::env::temp_dir().join(format!("openvrx-feed-seek-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_recording(&dir.join("s"), 2, 100, &[(200, -11.4)]);
+        let r = Recording::open(&p).unwrap();
+        let times = |start: f64, run_in: f64| {
+            let mut t = Vec::new();
+            let (_, st) = crate::walk_frames_from(
+                &r,
+                Start { at_s: start, run_in_s: run_in },
+                false,
+                openvrx_dsp::DemodKind::Polar,
+                "raw",
+                None,
+                |_, at| {
+                    if at >= start {
+                        t.push(at);
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            (t, st)
+        };
+        let (all, a) = times(0.0, 0.0);
+        let (part, b) = times(0.35, 0.1);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(b.lock, openvrx_dsp::LockState::Locked);
+        assert!((a.cn_db - b.cn_db).abs() < 0.7, "C/N {} vs {}", a.cn_db, b.cn_db);
+        let all: Vec<f64> = all.into_iter().filter(|&t| t >= 0.35).collect();
+        assert_eq!(all.len(), part.len());
+        assert!(all.len() > 6);
+        for (x, y) in all.iter().zip(&part) {
+            assert!((x - y).abs() < 1e-5, "field at {x} s in the whole decode, {y} s from the middle");
+        }
     }
 
     /// The app's gain loop at work while recording: the largest step down

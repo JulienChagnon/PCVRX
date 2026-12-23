@@ -40,8 +40,9 @@
 use crate::cn::EnvAcc;
 use crate::config::SyncConfig;
 use crate::filters::InterpTable;
+use crate::subcarrier;
 use openvrx_core::{
-    damage, dtype, FieldParity, LineFlags, LineQuality, LineRecord, RxId, StandardParams, VideoStandard,
+    damage, dtype, FieldParity, LineFlags, LineQuality, LineRecord, RxId, StandardParams, VideoStandard, WeakColour,
 };
 use std::collections::VecDeque;
 
@@ -132,6 +133,30 @@ pub struct SyncReport {
     pub vphase_fixes: u64,
 }
 
+/// Where in the line the sync pulses moved to, if they did. `hist` holds, per
+/// line, an off-grid pulse (None: none, or the line's own pulse was where
+/// it belongs) and whether the line was strong. Strong lines need the last
+/// `few` pulses within `spread` of each other. On weak lines noise does that
+/// by chance and a real move misses pulses too, so there it takes `votes`
+/// pulses near the newest among all lines of `hist`.
+fn moved_to(hist: &VecDeque<(Option<f64>, bool)>, (few, votes): (usize, usize), spread: f64) -> Option<f64> {
+    let newest = hist.back()?.0?;
+    let near = |h: &&(Option<f64>, bool)| h.0.is_some_and(|x| (x - newest).abs() < 0.5 * spread);
+    if hist.iter().rev().take(few).any(|h| !h.1) {
+        return (hist.iter().filter(near).count() >= votes).then_some(newest);
+    }
+    if hist.len() < few {
+        return None;
+    }
+    let (lo, hi) = hist
+        .iter()
+        .rev()
+        .take(few)
+        .filter_map(|h| h.0)
+        .fold((newest, newest), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    (hi - lo < spread).then_some(newest)
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Slots {
     line: u64,
@@ -149,6 +174,8 @@ pub struct Tbc {
     chroma: Option<(InterpTable, Vec<f32>)>,
     chroma_gate: openvrx_core::records::ChromaGate,
     chroma_key: Option<(u64, FieldParity, VideoStandard)>,
+    /// Colour from the I/Q, in input samples / [`subcarrier::DECIM`].
+    colour: subcarrier::Baseband,
     hz_lpf_frac: f64,
     // History.
     base: u64,
@@ -188,7 +215,8 @@ pub struct Tbc {
     cov: [f64; 3],
     misses: u32,
     slot0: PulseKind,
-    relock_hist: VecDeque<Option<f64>>,
+    /// Off-grid pulse of the last lines and whether the line was strong.
+    relock_hist: VecDeque<(Option<f64>, bool)>,
     expect_jump: bool,
     relock_flag: bool,
     /// Start of the next line after a relock found by acquisition.
@@ -506,6 +534,7 @@ impl Tbc {
             chroma: None,
             chroma_gate: Default::default(),
             chroma_key: None,
+            colour: Default::default(),
             hz_lpf_frac: (2.0 * lpf_cutoff_hz / fs).clamp(0.05, 1.0),
             base: 0,
             v: Vec::new(),
@@ -640,6 +669,59 @@ impl Tbc {
     /// the current end are dropped (overlap after a pipeline restart).
     pub fn append(&mut self, start: u64, video: &[f32], dmg: &[u8], env: &[f32], clip: &[u8]) {
         self.append_pair(start, video, dmg, env, clip, None);
+    }
+
+    /// Colour values of the next stretch of input (a gap starts over).
+    pub(crate) fn append_colour(&mut self, b: &subcarrier::Baseband) {
+        const D: u64 = subcarrier::DECIM as u64;
+        if b.uv.is_empty() {
+            return;
+        }
+        let c = &mut self.colour;
+        if c.first + c.uv.len() as u64 * D != b.first {
+            c.uv.clear();
+        }
+        // About four lines are in flight; keep 16.
+        if c.uv.len() > 4096 {
+            let cut = c.uv.len() - 2560;
+            c.uv.drain(..cut);
+            c.first += cut as u64 * D;
+        }
+        if c.uv.is_empty() {
+            c.first = b.first;
+        }
+        c.uv.extend_from_slice(&b.uv);
+    }
+
+    /// The colour of the line from `t0`, `step` input samples per grid sample.
+    fn weak_colour(&self, par: &StandardParams, t0: f64, step: f64, picture: bool) -> Option<WeakColour> {
+        if self.colour.uv.is_empty() || par.standard != VideoStandard::Ntsc {
+            return None;
+        }
+        let uv = &self.colour.uv;
+        let scale = 1.0 / subcarrier::DECIM as f64;
+        let at0 = (t0 - self.colour.first as f64) * scale;
+        let per = step * scale;
+        let last = (WeakColour::FIRST + WeakColour::STEP * WeakColour::POINTS) as f64;
+        if at0 + 80.0 * per < 0.0 || (at0 + last * per) as usize + 1 >= uv.len() {
+            return None;
+        }
+        let get = |grid: f64| {
+            let p = at0 + grid * per;
+            let i = p as usize;
+            let f = (p - i as f64) as f32;
+            let (a, b) = (uv[i], uv[i + 1]);
+            [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]
+        };
+        let mut burst = [0.0f32; 2];
+        for k in 0..7 {
+            let v = get(WeakColour::BURST - 9.0 + 3.0 * k as f64);
+            burst[0] += v[0] / 7.0;
+            burst[1] += v[1] / 7.0;
+        }
+        let points = if picture { WeakColour::POINTS } else { 0 };
+        let row = (0..points).map(|k| get((WeakColour::FIRST + WeakColour::STEP * k) as f64)).collect();
+        Some(WeakColour { t: t0 / self.fs, dt: step / self.fs, burst, uv: row })
     }
 
     pub(crate) fn enable_chroma(&mut self, phases: usize) {
@@ -1119,16 +1201,25 @@ impl Tbc {
     /// True when the envelope over absolute [a, b) shows a carrier well
     /// above the slicer's needs (`blind_cn_db`, not at the quantiser floor).
     fn line_strong(&self, a: f64, b: f64) -> bool {
+        self.line_above(a, b, self.cfg.blind_cn_db)
+    }
+
+    fn line_above(&self, a: f64, b: f64, cn_db: f32) -> bool {
+        self.line_cn(a, b).is_some_and(|c| c >= cn_db)
+    }
+
+    /// Envelope C/N (dB) over absolute [a, b); None at the quantiser floor.
+    fn line_cn(&self, a: f64, b: f64) -> Option<f32> {
         let base = self.base as f64;
         let n = self.env.len();
         let lo = ((a - base).max(0.0) as usize).min(n);
         let hi = ((b - base).max(0.0) as usize).min(n);
         if hi <= lo + 16 {
-            return false;
+            return None;
         }
         let mut acc = EnvAcc::default();
         acc.add_slice(&self.env[lo..hi]);
-        acc.mean() > 0.0 && !acc.at_floor(self.step2) && acc.cn_db_q(self.step2) >= self.cfg.blind_cn_db
+        (acc.mean() > 0.0 && !acc.at_floor(self.step2)).then(|| acc.cn_db_q(self.step2))
     }
 
     /// Mean and variance of v over absolute [a, b).
@@ -1355,22 +1446,20 @@ impl Tbc {
             // out, without colour).
             .or(outlier_at.map(|m| m - t_start));
         let missing = measured.is_none() || outlier;
-        self.relock_hist.push_back(if missing { off } else { None });
-        let need = if self.expect_jump { 1 } else { self.cfg.relock_pulses.max(1) as usize };
-        while self.relock_hist.len() > need {
+        let off = off.filter(|_| missing);
+        let strong = off.is_some()
+            && (!self.has_mag || self.line_above(t_start, t_start + self.p, self.cfg.relock_cn_db));
+        self.relock_hist.push_back((off, strong));
+        let few = self.cfg.relock_pulses.max(1) as usize;
+        let votes = few.max(self.cfg.relock_pulses_weak as usize);
+        while self.relock_hist.len() > 2 * votes {
             self.relock_hist.pop_front();
         }
-        let mut jump_to = None;
-        if self.relock_hist.len() == need && self.relock_hist.iter().all(|o| o.is_some()) {
-            let os: Vec<f64> = self.relock_hist.iter().map(|o| o.unwrap()).collect();
-            let spread = os.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-                - os.iter().cloned().fold(f64::INFINITY, f64::min);
-            if spread < self.us(0.5) {
-                let o = *os.last().unwrap();
-                let base_t = t_start + o;
-                jump_to = Some(if o < 0.5 * self.p { base_t + self.p } else { base_t });
-            }
-        }
+        let need = if self.expect_jump { (1, 1) } else { (few, votes) };
+        let mut jump_to = moved_to(&self.relock_hist, need, self.us(0.5)).map(|o| {
+            let base_t = t_start + o;
+            if o < 0.5 * self.p { base_t + self.p } else { base_t }
+        });
         if let Some(jt) = self.t_jump.take() {
             jump_to = Some(jt);
         }
@@ -1760,7 +1849,11 @@ impl Tbc {
             _ => self.blank_window(par),
         };
         let mut noise_meas = Vec::new();
-        if matches!(kind_lv, PulseKind::H | PulseKind::Eq) {
+        // Noise pulls the mean of an FM discriminator toward the middle of the band, the same way on every
+        // line: a smaller weight would only slow the drift, so readings of weak lines are left out. With
+        // them a fade dragged the black level up and the picture went black.
+        let weak = self.has_mag && !self.line_above(t0, t1, self.cfg.level_cn_db);
+        if !weak && matches!(kind_lv, PulseKind::H | PulseKind::Eq) {
             if let Some((m, var, n)) = self.mean_range(t0 + bw0, t0 + bw1) {
                 // An H window holds the burst: its spread is not noise.
                 let var = if kind_lv == PulseKind::H {
@@ -1770,14 +1863,19 @@ impl Tbc {
                 };
                 let r = (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
+                let before = self.lv.blank.x;
                 if self.lv.blank.update(m, r, q_b, gate) {
                     noise_meas.push(var);
+                    // A shift of the whole signal (the camera's coupling, the carrier) moves the tip as
+                    // well. Left behind, the tip soon fails its own gate, and the depth, which sets the
+                    // gain, stays wrong by a quarter for dozens of lines.
+                    self.lv.tip.x += self.lv.blank.x - before;
                 }
             }
         }
         // The tip keeps the pulse's own class: a pulse that looked like Eq on a picture line was likely
         // cut short or hit by a click at its tip, so its tip reading would pull the depth in.
-        if matches!(kind0, PulseKind::H | PulseKind::Broad) {
+        if !weak && matches!(kind0, PulseKind::H | PulseKind::Broad) {
             let w = if kind0 == PulseKind::H { par.hsync_us } else { par.broad_pulse_us };
             if let Some((m, var, n)) = self.mean_range(t0 + self.us(0.2 * w), t0 + self.us(0.8 * w)) {
                 let r = (self.lv.noise.powi(2)).max(var) / neff(n);
@@ -2006,6 +2104,11 @@ impl Tbc {
                 }
                 row
             }),
+            weak_colour: {
+                let first = par.first_active_field_line(parity);
+                let picture = (first..first + par.active_lines_per_field as usize).contains(&field_line);
+                if all_lost || flags.contains(LineFlags::VBI) { None } else { self.weak_colour(par, t0, step, picture) }
+            },
             damage: dmg,
             quality,
             // Video sample j represents input time j - 0.5 (phase difference).
@@ -2354,6 +2457,53 @@ mod fm_tests {
             .collect();
         let d = graded(&s, 32.0, 64.0, 0);
         assert!(d.iter().any(|&g| g != 0), "the subcarrier should pass grade_fm");
+    }
+}
+
+#[cfg(test)]
+mod relock_tests {
+    use super::*;
+
+    /// Lines (us) through `moved_to` as the tracker calls it: how often it moves.
+    fn moves(lines: impl Iterator<Item = (Option<f64>, bool)>) -> usize {
+        let cfg = SyncConfig::default();
+        let (few, votes) = (cfg.relock_pulses as usize, cfg.relock_pulses_weak as usize);
+        let mut hist = VecDeque::new();
+        let mut n = 0;
+        for l in lines {
+            hist.push_back(l);
+            while hist.len() > 2 * votes {
+                hist.pop_front();
+            }
+            if moved_to(&hist, (few, votes), 0.5).is_some() {
+                hist.clear();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn noise_pulses_do_not_move_the_line() {
+        // What a deep fade gives: no usable pulse on a third of the lines, the
+        // others anywhere in the search window around the right place.
+        let mut rng = crate::testsig::Rng::new(3);
+        let mut noise = |strong| -> Vec<(Option<f64>, bool)> {
+            (0..100_000)
+                .map(|_| {
+                    let x = 63.5 + 3.2 * (rng.uniform() - 0.5);
+                    ((rng.uniform() > 0.33 && (x - 63.5).abs() > 0.4).then_some(x), strong)
+                })
+                .collect()
+        };
+        let (weak, strong) = (noise(false), noise(true));
+        assert!(moves(strong.into_iter()) > 100, "three pulses in a row agree often enough in noise");
+        let n = moves(weak.into_iter());
+        assert!(n < 10, "{n} moves in 100000 lines of noise");
+        // A real move: three strong lines, or weak ones that miss half their pulses.
+        assert_eq!(moves([(Some(20.0), true); 3].into_iter()), 1);
+        assert_eq!(moves([(Some(20.0), false); 11].into_iter()), 0);
+        assert_eq!(moves((0..24).map(|k| ((k % 2 == 1).then_some(20.0), false))), 1);
     }
 }
 
