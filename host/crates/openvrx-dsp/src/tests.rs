@@ -551,6 +551,57 @@ fn split_chroma_preserves_timing_and_levels_across_gaps() {
     }
 }
 
+/// Small pushes that leave their last block in the back half give the lines
+/// of one long push, across gaps, retunes and a noisy picture.
+#[test]
+fn overlapped_pushes_match_one_long_push() {
+    let spec = SigSpec {
+        cn_db: Some(6.0),
+        sample_format: SampleFormat::from_preset(LanePreset::I8Q8, 6),
+        ..SigSpec::default()
+    };
+    let n = secs(&spec, 0.1) / 8192 * 8192;
+    let mut gen = SigGen::new(spec.clone());
+    let parts: Vec<Vec<openvrx_core::Complex32>> = (0..3)
+        .map(|_| {
+            let c = gen.next(n);
+            c.re.iter().zip(&c.im).map(|(&a, &b)| openvrx_core::Complex32::new(a as f32, b as f32)).collect()
+        })
+        .collect();
+    let replay = |overlap: bool, thread: bool| {
+        let mut cfg = cfg_for(&spec);
+        cfg.channel_filter.follow_hz = Some(1.75e6);
+        cfg.pipeline_thread = thread;
+        let mut d = RxDsp::new(0, cfg);
+        d.set_overlap(overlap);
+        let mut out = Vec::new();
+        for (k, p) in parts.iter().enumerate() {
+            for x in p.chunks(if overlap { 8192 } else { n }) {
+                d.push_iq(x, 1, &mut out);
+            }
+            match k {
+                0 => d.mark_gap(3000),
+                1 => d.note_event(RxEvent::Retuned { mhz: 5800, offset_khz: 0 }),
+                _ => {}
+            }
+        }
+        d.set_overlap(false);
+        d.push_iq(&[], 1, &mut out);
+        out
+    };
+    let long = replay(false, true);
+    assert!(long.len() > 3000, "{} lines", long.len());
+    for thread in [true, false] {
+        let short = replay(true, thread);
+        assert_eq!(long.len(), short.len());
+        for (a, b) in long.iter().zip(&short) {
+            assert_eq!((a.src_position, a.field_seq, a.frame_line), (b.src_position, b.field_seq, b.frame_line));
+            assert_eq!(a.samples, b.samples);
+            assert_eq!(a.damage, b.damage);
+        }
+    }
+}
+
 #[test]
 fn recovers_from_usb_gaps() {
     let spec = SigSpec {

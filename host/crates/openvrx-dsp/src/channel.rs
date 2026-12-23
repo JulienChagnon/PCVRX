@@ -250,9 +250,344 @@ impl ChannelFilter {
     }
 }
 
+/// Low-pass for an output far narrower than the sample rate: computed at
+/// every 8th sample, straight lines between, 8 samples late (a line needs its
+/// far end). The grid counts from the reset, so the blocks do not matter.
+#[derive(Clone, Debug)]
+struct SlowFir {
+    /// Zeros in front make the length a multiple of 32.
+    taps: Vec<f32>,
+    delay: usize,
+    buf: Vec<f32>,
+    /// Samples since the last grid point (0..SLOW), and the line's ends.
+    at: usize,
+    ends: (f32, f32),
+}
+
+/// Grid of [`SlowFir`] in samples.
+const SLOW: usize = 8;
+
+impl SlowFir {
+    fn new(h: Vec<f32>) -> SlowFir {
+        let mut taps = vec![0.0; h.len().next_multiple_of(32) - h.len()];
+        taps.extend_from_slice(&h);
+        SlowFir { delay: (h.len() - 1) / 2 + SLOW, buf: vec![0.0; taps.len() - 1], taps, at: 0, ends: (0.0, 0.0) }
+    }
+
+    fn delay(&self) -> usize {
+        self.delay
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(self.taps.len() - 1, 0.0);
+        self.at = 0;
+        self.ends = (0.0, 0.0);
+    }
+
+    /// Filters `x` into `y` (same length).
+    fn process(&mut self, x: &[f32], y: &mut [f32]) {
+        self.buf.extend_from_slice(x);
+        (self.at, self.ends) = slow_kernel(&self.taps, &self.buf, self.at, self.ends, y);
+        self.buf.drain(..x.len());
+    }
+}
+
+dispatch! {
+    /// Lines between sum_j h[j] b[k + j] at the grid points k. Returns the
+    /// place on the grid and the line's ends for the next block.
+    fn slow_kernel(taps: &[f32], b: &[f32], at: usize, ends: (f32, f32), y: &mut [f32]) -> (usize, (f32, f32)) {
+        const W: usize = 32;
+        let (l, n) = (taps.len(), y.len());
+        let (mut at, mut ends) = (at, ends);
+        let mut done = 0;
+        while done < n {
+            if at == 0 {
+                let mut acc = [0.0f32; W];
+                for (h, v) in taps.chunks_exact(W).zip(b[done..done + l].chunks_exact(W)) {
+                    let h: &[f32; W] = h.try_into().expect("32 taps");
+                    let v: &[f32; W] = v.try_into().expect("32 samples");
+                    for i in 0..W {
+                        acc[i] = h[i].mul_add(v[i], acc[i]);
+                    }
+                }
+                ends = (ends.1, acc.iter().sum());
+            }
+            let m = (SLOW - at).min(n - done);
+            let step = (ends.1 - ends.0) / SLOW as f32;
+            for (i, o) in y[done..done + m].iter_mut().enumerate() {
+                *o = ends.0 + step * (at + i) as f32;
+            }
+            done += m;
+            at = (at + m) % SLOW;
+        }
+        (at, ends)
+    }
+}
+
+/// Channel filter that follows the carrier (FM threshold extension).
+///
+/// A filter fixed on the centre of the video swing hears peak white and sync
+/// off to one side: the noise it passes is centred elsewhere than the
+/// carrier, so the phase slips toward the centre (dark dots on white, light
+/// ones on black). This one demodulates the channel FIR's output once,
+/// smooths that frequency, mixes the signal down by it, filters around 0 Hz,
+/// demodulates again and adds the smoothed frequency back. Whatever the
+/// estimate gets wrong stays in the mixed signal and is demodulated there.
+#[derive(Clone, Debug)]
+pub struct Follow {
+    fs: f64,
+    min_hz: f64,
+    full_hz: f64,
+    lo_db: f32,
+    hi_db: f32,
+    cutoff_hz: f64,
+    beta: f64,
+    est: SlowFir,
+    fi: SymFir,
+    fq: SymFir,
+    /// Input waiting for its estimate, and estimate waiting for its output.
+    xr: Vec<f32>,
+    xi: Vec<f32>,
+    w_hist: Vec<f32>,
+    prev_in: (f32, f32),
+    prev_out: (f32, f32),
+    phase: f32,
+    d1: Vec<f32>,
+    w: Vec<f32>,
+    /// Tap sets designed so far, by cutoff (f64 bits).
+    designs: Vec<(u64, Vec<f32>)>,
+}
+
+impl Follow {
+    pub fn new(cfg: &ChannelFilterConfig, fs: f64) -> Option<Follow> {
+        let min_hz = cfg.follow_hz.filter(|&v| v > 0.0)? as f64;
+        let est_hz = cfg.follow_est_hz as f64;
+        let n_est = kaiser_len(30.0, 1.6 * est_hz / fs, 127);
+        let est = SlowFir::new(design_lowpass(n_est, est_hz / fs, kaiser_beta(30.0)));
+        let n = kaiser_len(cfg.atten_db as f64, cfg.transition_hz as f64 / fs, cfg.max_taps);
+        let beta = kaiser_beta(cfg.atten_db as f64);
+        let h = design_lowpass(n, min_hz / fs, beta);
+        let mut f = Follow {
+            fs,
+            min_hz,
+            full_hz: (cfg.cutoff_hz as f64).max(min_hz),
+            lo_db: cfg.follow_lo_db,
+            hi_db: cfg.follow_hi_db,
+            cutoff_hz: min_hz,
+            beta,
+            est,
+            fi: SymFir::new(h.clone()),
+            fq: SymFir::new(h),
+            xr: Vec::new(),
+            xi: Vec::new(),
+            w_hist: Vec::new(),
+            prev_in: (0.0, 0.0),
+            prev_out: (0.0, 0.0),
+            phase: 0.0,
+            d1: Vec::new(),
+            w: Vec::new(),
+            designs: Vec::new(),
+        };
+        f.reset();
+        Some(f)
+    }
+
+    pub fn delay(&self) -> usize {
+        self.est.delay() + self.fi.delay()
+    }
+
+    pub fn cutoff_hz(&self) -> f64 {
+        self.cutoff_hz
+    }
+
+    pub fn reset(&mut self) {
+        self.est.reset();
+        self.fi.reset();
+        self.fq.reset();
+        self.xr = vec![0.0; self.est.delay()];
+        self.xi = vec![0.0; self.est.delay()];
+        self.w_hist = vec![0.0; self.fi.delay()];
+        self.prev_in = (0.0, 0.0);
+        self.prev_out = (0.0, 0.0);
+        self.phase = 0.0;
+    }
+
+    pub fn adapt(&mut self, cn_db: f32) {
+        if !cn_db.is_finite() {
+            return;
+        }
+        let t = ((cn_db - self.lo_db) / (self.hi_db - self.lo_db).max(0.1)).clamp(0.0, 1.0) as f64;
+        let q = 0.25e6;
+        let c = ((self.min_hz + t * (self.full_hz - self.min_hz)) / q).round() * q;
+        if (c - self.cutoff_hz).abs() >= 0.5 * q {
+            self.cutoff_hz = c;
+            let key = c.to_bits();
+            let h = match self.designs.iter().find(|d| d.0 == key) {
+                Some(d) => d.1.clone(),
+                None => {
+                    let h = design_lowpass(self.fi.len(), (c / self.fs).min(0.5), self.beta);
+                    self.designs.push((key, h.clone()));
+                    h
+                }
+            };
+            self.fi.set_taps(h.clone());
+            self.fq.set_taps(h);
+        }
+    }
+
+    /// `re`, `im`: in, the channel FIR's output; out, the followed signal at
+    /// 0 Hz, whose envelope the click repair judges. `d`: rad per sample in
+    /// the input's frame. `legal`: range the first frequency is held to
+    /// before it is smoothed, so a slip pulls the estimate less.
+    pub fn process(&mut self, re: &mut [f32], im: &mut [f32], legal: Option<(f32, f32)>, d: &mut [f32]) {
+        let n = re.len();
+        if n == 0 {
+            return;
+        }
+        self.d1.resize(n, 0.0);
+        self.w.resize(n, 0.0);
+        crate::vmath::polar(re, im, self.prev_in, &mut self.d1);
+        self.prev_in = (re[n - 1], im[n - 1]);
+        if let Some((a, b)) = legal {
+            hold(&mut self.d1, a, b);
+        }
+        self.est.process(&self.d1, &mut self.w);
+        self.xr.extend_from_slice(re);
+        self.xi.extend_from_slice(im);
+        self.phase = mix_down(&self.xr[..n], &self.xi[..n], &self.w, self.phase, re, im);
+        self.xr.drain(..n);
+        self.xi.drain(..n);
+        self.fi.process_in_place(re);
+        self.fq.process_in_place(im);
+        crate::vmath::polar(re, im, self.prev_out, d);
+        self.prev_out = (re[n - 1], im[n - 1]);
+        self.w_hist.extend_from_slice(&self.w);
+        for (o, &w) in d.iter_mut().zip(&self.w_hist) {
+            *o += w;
+        }
+        self.w_hist.drain(..n);
+    }
+}
+
+dispatch! {
+    /// Clamps to [a, b].
+    fn hold(v: &mut [f32], a: f32, b: f32) {
+        for x in v {
+            *x = x.max(a).min(b);
+        }
+    }
+}
+
+dispatch! {
+    /// (re, im) = x exp(-j ph), ph the running sum of `w` from `ph0`.
+    /// Returns the last phase. Eight samples at a time: a running sum within
+    /// the eight, so only the start phase is carried serially.
+    fn mix_down(xr: &[f32], xi: &[f32], w: &[f32], ph0: f32, re: &mut [f32], im: &mut [f32]) -> f32 {
+        use crate::fastmath::{sin_cos, wrap_pi};
+        const W: usize = 8;
+        let n = xr.len().min(xi.len()).min(w.len()).min(re.len()).min(im.len());
+        let full = n / W * W;
+        let mut ph = ph0;
+        for k in (0..full).step_by(W) {
+            let mut p: [f32; W] = w[k..k + W].try_into().expect("8 lanes");
+            for step in [1, 2, 4] {
+                let q = p;
+                for l in step..W {
+                    p[l] += q[l - step];
+                }
+            }
+            let x: &[f32; W] = xr[k..k + W].try_into().expect("8 lanes");
+            let y: &[f32; W] = xi[k..k + W].try_into().expect("8 lanes");
+            let (mut a, mut b) = ([0.0f32; W], [0.0f32; W]);
+            for l in 0..W {
+                let (s, c) = sin_cos(ph + p[l]);
+                a[l] = x[l] * c + y[l] * s;
+                b[l] = y[l] * c - x[l] * s;
+            }
+            re[k..k + W].copy_from_slice(&a);
+            im[k..k + W].copy_from_slice(&b);
+            ph = wrap_pi(ph + p[W - 1]);
+        }
+        for k in full..n {
+            ph = wrap_pi(ph + w[k]);
+            let (s, c) = sin_cos(ph);
+            re[k] = xr[k] * c + xi[k] * s;
+            im[k] = xi[k] * c - xr[k] * s;
+        }
+        ph
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_fir_matches_the_full_filter_in_any_blocks() {
+        let h = design_lowpass(127, 0.01, kaiser_beta(30.0));
+        let mut rng = crate::testsig::Rng::new(3);
+        let x: Vec<f32> = (0..20_000).map(|k| (k as f32 * 0.04).sin() + rng.gauss() as f32).collect();
+        let mut full = vec![0.0; x.len()];
+        SymFir::new(h.clone()).process(&x, &mut full);
+        let mut want = vec![0.0; SLOW];
+        want.extend_from_slice(&full[..x.len() - SLOW]);
+        for blocks in [vec![2048], vec![1, 7, 2048, 3, 64]] {
+            let mut f = SlowFir::new(h.clone());
+            let (mut got, mut at, mut b) = (vec![0.0; x.len()], 0, 0);
+            while at < x.len() {
+                let end = (at + blocks[b % blocks.len()]).min(x.len());
+                f.process(&x[at..end], &mut got[at..end]);
+                (at, b) = (end, b + 1);
+            }
+            let rms = |v: &mut dyn Iterator<Item = f32>| (v.map(|e| e * e).sum::<f32>() / x.len() as f32).sqrt();
+            let err = rms(&mut got.iter().zip(&want).map(|(a, b)| a - b)) / rms(&mut want.iter().copied());
+            assert!(err < 0.02, "error {err}");
+        }
+    }
+
+    /// Cost of the stages, ms per 1/60 s field at 40 MS/s (cargo test --release -p openvrx-dsp follow_cost -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn follow_cost() {
+        let n = 2048;
+        let blocks = 326;
+        let mut rng = crate::testsig::Rng::new(9);
+        let src: Vec<f32> = (0..2 * n).map(|_| rng.gauss() as f32).collect();
+        let cfg = ChannelFilterConfig { follow_hz: Some(1.75e6), ..Default::default() };
+        let mut f = Follow::new(&cfg, 40e6).unwrap();
+        let mut d = vec![0.0; n];
+        let mut time = |name: &str, run: &mut dyn FnMut(&mut [f32], &mut [f32], &mut [f32])| {
+            let mut best = f64::MAX;
+            for _ in 0..12 {
+                let t = std::time::Instant::now();
+                for _ in 0..blocks {
+                    let (mut re, mut im) = (src[..n].to_vec(), src[n..].to_vec());
+                    run(&mut re, &mut im, &mut d);
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!("{name:16} {best:.2} ms");
+        };
+        time("follow, all", &mut |re, im, d| f.process(re, im, Some((-1.0, 1.0)), d));
+        time("copy only", &mut |_, _, _| ());
+        let h = design_lowpass(127, 0.01, kaiser_beta(30.0));
+        let (mut full, mut slow) = (SymFir::new(h.clone()), SlowFir::new(h));
+        time("estimate, full", &mut |re, _, d| full.process(re, d));
+        time("estimate, slow", &mut |re, _, d| slow.process(re, d));
+        let (mut a, mut b) = (SymFir::new(f.fi.taps().to_vec()), SymFir::new(f.fi.taps().to_vec()));
+        eprintln!("{} taps", a.len());
+        time("two filters", &mut |re, im, _| {
+            a.process_in_place(re);
+            b.process_in_place(im);
+        });
+        time("demodulate", &mut |re, im, d| crate::vmath::polar(re, im, (1.0, 0.0), d));
+        let w = vec![0.01; n];
+        time("mix down", &mut |re, im, _| {
+            let (x, y) = (re.to_vec(), im.to_vec());
+            mix_down(&x, &y, &w, 0.0, re, im);
+        });
+    }
 
     #[test]
     fn tracking_preserves_offset_tone_across_blocks() {
@@ -266,6 +601,86 @@ mod tests {
         assert!((x[511].hypot(y[511]) - 1.0).abs() < 0.001);
         f.reset();
         assert_eq!(f.feedback, (0.0, 0.0, 0.0));
+    }
+
+    fn follow_cfg() -> ChannelFilterConfig {
+        ChannelFilterConfig {
+            min_cutoff_hz: 3.25e6,
+            follow_hz: Some(1.75e6),
+            ..ChannelFilterConfig::default()
+        }
+    }
+
+    /// FM (rad per sample `w`) plus noise at `cn_db` in the full band.
+    fn fm(w: &[f32], cn_db: f32) -> (Vec<f32>, Vec<f32>) {
+        let mut rng = crate::testsig::Rng::new(5);
+        let s = 10f64.powf(-cn_db as f64 / 20.0) / std::f64::consts::SQRT_2;
+        let mut ph = 0.0f64;
+        w.iter()
+            .map(|&w| {
+                ph += w as f64;
+                ((ph.cos() + s * rng.gauss()) as f32, (ph.sin() + s * rng.gauss()) as f32)
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn follow_keeps_timing_and_does_not_depend_on_blocks() {
+        let k = (std::f64::consts::TAU / 40e6) as f32;
+        // Steps between -2.2 and +2.3 MHz, 200 samples (5 us) each.
+        let w: Vec<f32> = (0..6000).map(|n| k * if (n / 200) % 2 == 0 { -2.2e6 } else { 2.3e6 }).collect();
+        let run = |cn: f32, blocks: &[usize]| {
+            let (mut re, mut im) = fm(&w, 60.0);
+            let mut f = Follow::new(&follow_cfg(), 40e6).unwrap();
+            f.adapt(cn);
+            let mut d = vec![0.0; w.len()];
+            let (mut p, mut j) = (0, 0);
+            while p < w.len() {
+                let e = (p + blocks[j % blocks.len()]).min(w.len());
+                f.process(&mut re[p..e], &mut im[p..e], None, &mut d[p..e]);
+                (p, j) = (e, j + 1);
+            }
+            (d, f.delay(), f.cutoff_hz())
+        };
+        for (cn, cutoff) in [(0.0, 1.75e6), (20.0, 8e6)] {
+            let (a, delay, c) = run(cn, &[2048]);
+            assert_eq!(c, cutoff);
+            let (b, ..) = run(cn, &[17, 600, 1, 333]);
+            for n in 400..w.len() - delay {
+                assert!((a[n + delay] - b[n + delay]).abs() < 1e-3, "block size matters at {n}");
+                // The middle of each step is exact, at the reported delay.
+                if (60..140).contains(&(n % 200)) {
+                    assert!((a[n + delay] - w[n]).abs() < 0.03 * k * 4.5e6, "n={n}");
+                }
+            }
+        }
+    }
+
+    /// Peak white near threshold: the fixed 2 MHz filter slips toward its
+    /// centre again and again, the following one hardly ever.
+    #[test]
+    fn follow_stops_slips_on_peak_white() {
+        let k = (std::f64::consts::TAU / 40e6) as f32;
+        let w = vec![2.3e6 * k; 400_000];
+        let mean = |d: &[f32]| d[2000..].iter().map(|&x| x as f64).sum::<f64>() / (d.len() - 2000) as f64;
+        // Each slip takes one turn (2 pi) out of the summed frequency.
+        let slips = |d: &[f32]| (w[0] as f64 - mean(d)) * (d.len() - 2000) as f64 / std::f64::consts::TAU;
+        let (re0, im0) = fm(&w, -2.0);
+        let mut d = vec![0.0; w.len()];
+        let (mut re, mut im) = (re0.clone(), im0.clone());
+        let mut fixed = ChannelFilter::new(&ChannelFilterConfig::default(), 40e6);
+        fixed.adapt(-2.0);
+        fixed.process(&mut re, &mut im);
+        crate::vmath::polar(&re, &im, (0.0, 0.0), &mut d);
+        let before = slips(&d);
+        let (mut re, mut im) = (re0, im0);
+        let mut wide = ChannelFilter::new(&follow_cfg(), 40e6);
+        wide.adapt(-2.0);
+        wide.process(&mut re, &mut im);
+        Follow::new(&follow_cfg(), 40e6).unwrap().process(&mut re, &mut im, Some((-2.2e6 * k, 2.3e6 * k)), &mut d);
+        let after = slips(&d);
+        eprintln!("slips in 10 ms of white: fixed 2 MHz {before:.0}, following {after:.0}");
+        assert!(before > 500.0 && after.abs() < 0.1 * before, "{before} {after}");
     }
 
     #[test]

@@ -56,7 +56,7 @@ mod tests;
 pub use config::*;
 pub use sync::LockState;
 
-use channel::{ChannelFilter, Nco};
+use channel::{ChannelFilter, Follow, Nco};
 use clicks::ClickRepair;
 use demod::{ChannelState, Demod};
 use filters::{design_lowpass, first_order_shelf, kaiser_beta, kaiser_len, Biquad, SymFir};
@@ -491,7 +491,7 @@ enum Runner {
 /// [`RxDspConfig::pipeline_thread`] is set. Each call to
 /// [`RxDsp::push_bytes`] drains the back half before it returns, so every
 /// line of the pushed data is in `out` and the result does not depend on
-/// the threading.
+/// the threading. A live source can give that up ([`RxDsp::set_overlap`]).
 pub struct RxDsp {
     rx: RxId,
     cfg: RxDspConfig,
@@ -501,11 +501,16 @@ pub struct RxDsp {
     fe: FrontEnd,
     nco: Nco,
     chan: ChannelFilter,
+    follow: Option<Follow>,
     demod: Demod,
     clicks: ClickRepair,
     spectrum: Option<SpectrumTap>,
     back: Arc<Mutex<Back>>,
     runner: Runner,
+    /// The last block of a push may still be in the back half, and its
+    /// lines when something had to wait for it between pushes.
+    overlap: bool,
+    held: Vec<LineRecord>,
     snap: TbcSnap,
     spare: Vec<Mid>,
     // Pipeline bookkeeping.
@@ -585,6 +590,7 @@ impl RxDsp {
             cfg.stats_window_ms,
         );
         let chan = ChannelFilter::new(&cfg.channel_filter, fs);
+        let follow = (cfg.demod == DemodKind::Polar).then(|| Follow::new(&cfg.channel_filter, fs)).flatten();
         let demod = Demod::new(
             cfg.demod,
             fs,
@@ -693,11 +699,14 @@ impl RxDsp {
             fe,
             nco: Nco::new(fs),
             chan,
+            follow,
             demod,
             clicks,
             spectrum,
             back,
             runner,
+            overlap: false,
+            held: Vec::new(),
             snap,
             spare: Vec::new(),
             in_index: 0,
@@ -748,14 +757,32 @@ impl RxDsp {
     }
 
     /// The back half, for control operations between blocks (it is idle
-    /// then: every push drains it before returning).
+    /// then: every push drains it before returning, or `settle` did).
     fn back(&self) -> MutexGuard<'_, Back> {
         lock(&self.back)
     }
 
+    /// With `on`, a push returns while the back half still works on its last
+    /// block, whose lines come with the next push. Pushes of a few blocks
+    /// otherwise spend much of their time waiting for that block.
+    pub fn set_overlap(&mut self, on: bool) {
+        self.settle();
+        self.overlap = on;
+    }
+
+    /// Waits for the block a push left in the back half.
+    fn settle(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        self.finish_back(&mut held);
+        self.held = held;
+    }
+
     /// Replaces the configuration. The chain restarts (sync re-acquires).
     pub fn set_config(&mut self, cfg: RxDspConfig) {
+        self.settle();
         let mut fresh = RxDsp::new(self.rx, cfg);
+        fresh.overlap = self.overlap;
+        fresh.held = std::mem::take(&mut self.held);
         fresh.in_index = self.in_index;
         fresh.seg_start = self.in_index;
         fresh.bytes = self.bytes;
@@ -775,9 +802,12 @@ impl RxDsp {
     fn restart_chain(&mut self, lut: bool) {
         self.lut_path = lut;
         self.chan.reset();
+        if let Some(f) = &mut self.follow {
+            f.reset();
+        }
         self.demod.reset();
         self.clicks.reset();
-        let dc = if lut { 0 } else { self.chan.delay() };
+        let dc = if lut { 0 } else { self.chan.delay() + self.follow.as_ref().map_or(0, |f| f.delay()) };
         self.d_pre = dc + self.demod.extra_delay();
         self.d_clicks = self.clicks.delay();
         let total = self.total_delay();
@@ -841,6 +871,7 @@ impl RxDsp {
     }
 
     fn run(&mut self, re: &mut [f32], im: &mut [f32], words: Option<&[u16]>, host_ns: u64, out: &mut Vec<LineRecord>) {
+        out.append(&mut self.held);
         let b = self.cfg.block.max(256);
         let mut pos = 0;
         while pos < re.len() {
@@ -853,7 +884,9 @@ impl RxDsp {
             self.submit(mid);
             pos = e;
         }
-        self.finish_back(out);
+        if !self.overlap {
+            self.finish_back(out);
+        }
     }
 
     /// Hands a block to the back half.
@@ -929,6 +962,16 @@ impl RxDsp {
         }
     }
 
+    /// Lowest and highest legal video frequency (sync tip, peak white) after
+    /// the NCO, while locked.
+    fn level_range(&self) -> Option<(f64, f64)> {
+        let (tip, blank) = self.snap.levels.filter(|_| self.snap.lock == LockState::Locked)?;
+        let sync = -(self.snap.standard?.params().sync_ire as f64);
+        let white = blank + (blank - tip) * 100.0 / sync;
+        let shift = self.nco.shift_hz();
+        Some((tip.min(white) - shift, tip.max(white) - shift))
+    }
+
     /// Front half of one block: returns the block for the back half.
     #[allow(clippy::too_many_arguments)]
     fn front_block(
@@ -971,12 +1014,15 @@ impl RxDsp {
         let cn_db = cn::lin_to_db(self.fe.block_cn);
         if self.cfg.sample_format.lanes.has_magnitude() {
             self.cn_smooth_db = if self.cn_smooth_db.is_finite() {
-                self.cn_smooth_db + 0.1 * (cn_db - self.cn_smooth_db)
+                self.cn_smooth_db + self.cfg.channel_filter.cn_smooth.clamp(0.01, 1.0) * (cn_db - self.cn_smooth_db)
             } else {
                 cn_db
             };
             if !lut {
                 self.chan.adapt(self.cn_smooth_db);
+                if let Some(f) = &mut self.follow {
+                    f.adapt(self.cn_smooth_db);
+                }
             }
         }
         let cn_lin = if self.cn_smooth_db.is_finite() {
@@ -987,6 +1033,7 @@ impl RxDsp {
         let p_raw = self.fe.mean_power().max(1e-6);
         let a2 = p_raw * cn_lin / (1.0 + cn_lin);
         let nfrac = if lut { 1.0 } else { self.chan.noise_fraction() };
+        let nfrac = self.follow.as_ref().map_or(nfrac, |f| nfrac.min(2.0 * f.cutoff_hz() / self.fs));
         let n2 = (p_raw / (1.0 + cn_lin) * nfrac).max(1e-9);
         let chs = ChannelState {
             power: a2 + n2,
@@ -1005,9 +1052,17 @@ impl RxDsp {
         } else {
             self.nco.process(re, im);
             self.chan.process(re, im);
-            power(re, im, &mut self.envd);
-            lap(&mut self.stage_ns, 1);
-            self.demod.process(re, im, chs, &mut self.d);
+            let legal = self.level_range();
+            if let Some(f) = &mut self.follow {
+                lap(&mut self.stage_ns, 1);
+                let k = std::f64::consts::TAU / self.fs;
+                f.process(re, im, legal.map(|(a, b)| ((a * k) as f32, (b * k) as f32)), &mut self.d);
+                power(re, im, &mut self.envd);
+            } else {
+                power(re, im, &mut self.envd);
+                lap(&mut self.stage_ns, 1);
+                self.demod.process(re, im, chs, &mut self.d);
+            }
         }
         // Mean frequency (AFC acquisition) in absolute Hz.
         let k_hz = self.fs / std::f64::consts::TAU;
@@ -1093,6 +1148,7 @@ impl RxDsp {
 
     /// Enables (Some) or disables (None) the demodulator tap.
     pub fn set_demod_tap(&mut self, point: Option<TapPoint>) {
+        self.settle();
         self.tap = point;
         self.tap_buf = None;
         self.mag_delay_c = Delay::new(self.d_clicks, 0.0);
@@ -1180,6 +1236,7 @@ impl RxDsp {
     /// next pushed data. Lines touching the gap are flagged SAMPLES_LOST;
     /// short gaps are coasted through, long ones re-acquire.
     pub fn mark_gap(&mut self, lost_samples: u64) {
+        self.settle();
         self.unpack.reset();
         self.gaps += 1;
         self.lost_samples += lost_samples;
@@ -1192,6 +1249,7 @@ impl RxDsp {
 
     /// Control events.
     pub fn note_event(&mut self, ev: RxEvent) {
+        self.settle();
         match ev {
             RxEvent::GainChanged { .. } => {
                 let until = self.in_index + (self.cfg.dc.armed_ms as f64 * 1e-3 * self.fs) as u64;

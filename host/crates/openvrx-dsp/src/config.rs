@@ -143,10 +143,24 @@ pub struct ChannelFilterConfig {
     /// Optional tracking pole after the channel FIR, in Hz.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracking_hz: Option<f32>,
+    /// Carrier-following filter after the channel FIR (polar demodulator
+    /// only): its one-sided cutoff (Hz) at or below `follow_lo_db`. None
+    /// leaves it out. It lets `min_cutoff_hz` stay wide enough for sync tip
+    /// and peak white (about 2.3 MHz from the centre) on weak signals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_hz: Option<f32>,
+    /// Bandwidth of the smoothed frequency the following filter centres on.
+    pub follow_est_hz: f32,
+    pub follow_lo_db: f32,
+    /// At or above this C/N the following filter is as wide as `cutoff_hz`.
+    pub follow_hi_db: f32,
     /// At or below this C/N the cutoff is `min_cutoff_hz`.
     pub cn_lo_db: f32,
     /// At or above this C/N the cutoff is `cutoff_hz`.
     pub cn_hi_db: f32,
+    /// Share of each block's C/N taken into the smoothed one that steers
+    /// the filters (0..1]: 0.1 settles in about 10 blocks, 0.3 in 3.
+    pub cn_smooth: f32,
     pub max_taps: usize,
 }
 
@@ -160,8 +174,13 @@ impl Default for ChannelFilterConfig {
             adaptive: true,
             min_cutoff_hz: 2.0e6,
             tracking_hz: None,
+            follow_hz: None,
+            follow_est_hz: 0.4e6,
+            follow_lo_db: 2.0,
+            follow_hi_db: 10.0,
             cn_lo_db: 2.0,
             cn_hi_db: 10.0,
+            cn_smooth: 0.1,
             max_taps: 63,
         }
     }
