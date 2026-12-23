@@ -31,9 +31,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from bench import build_id
+
 DEMODS = ["polar", "lut", "ls", "pll", "ekf"]
 PRESETS = ["raw", "low_latency", "balanced"]
-DEFAULT_CLI = Path(__file__).resolve().parents[2] / "host/target/main/release/openvrx-cli"
+DEFAULT_CLI = Path(__file__).resolve().parents[2] / "host/target/release/openvrx-cli"
 STEP_RE = re.compile(r"^a(\d+)$")
 
 
@@ -252,6 +254,11 @@ def main():
     p.add_argument("--frames", type=int, default=30)
     p.add_argument("--skip", type=int, default=10)
     a = ap.parse_args()
+    if a.cmd != "summarize":
+        dc = a.ladder / "demod-compare"
+        dc.mkdir(parents=True, exist_ok=True)
+        with open(dc / "builds.txt", "a") as fh:  # results already there keep the build of their own run
+            fh.write(f"{a.cmd}: {build_id(a.cli)}\n")
     {"run": cmd_run, "summarize": cmd_summarize, "speed": cmd_speed}[a.cmd](a)
 
 

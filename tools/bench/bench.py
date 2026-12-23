@@ -51,6 +51,7 @@ Every argument is listed by --help. Needs pyserial only for esp32/c5 control.
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 import math
@@ -65,8 +66,15 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = ".exe" if platform.system() == "Windows" else ""
-DEFAULT_CLI = os.path.join(ROOT, "host", "target", "main", "release", "openvrx-cli" + EXE)
-DEFAULT_APP = os.path.join(ROOT, "host", "target", "main", "release", "pcvrx" + EXE)
+DEFAULT_CLI = os.path.join(ROOT, "host", "target", "release", "openvrx-cli" + EXE)
+DEFAULT_APP = os.path.join(ROOT, "host", "target", "release", "pcvrx" + EXE)
+
+
+def build_id(path):
+    """Which build made a result: path, build time and the first 12 hex digits of its SHA-256."""
+    with open(path, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()[:12]
+    return f"{os.path.abspath(path)} built {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(os.path.getmtime(path)))} sha256 {sha}"
 
 # Attenuator press and gap (ms), sent to att_ctl at the start of every run by
 # every bench script (bench.py, t3u_ladder.py; lab_check warns on any other
@@ -652,6 +660,7 @@ def main():
     c5 = open_serial(args.c5) if args.c5 else None
     meta = {k: v for k, v in vars(args).items()}
     meta["started"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    meta["cli_build"] = build_id(args.cli)
     video = setup_video(args, att)
     if video:
         meta["video"] = video

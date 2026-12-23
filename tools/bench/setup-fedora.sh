@@ -29,7 +29,7 @@ sudo udevadm trigger
 sudo usermod -aG dialout "$USER"
 
 # Host tools.
-(cd host && CARGO_TARGET_DIR=target/main cargo build --release -p openvrx-cli)
+(cd host && cargo build --release -p openvrx-cli)
 
 cat <<'EOF'
 

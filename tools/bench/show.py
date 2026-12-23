@@ -33,7 +33,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CLI = os.path.join(ROOT, "host", "target", "main", "release", "openvrx-cli")
+CLI = os.path.join(ROOT, "host", "target", "release", "openvrx-cli")
 sys.path.insert(0, os.path.join(ROOT, "tools", "denoise"))
 from denoise_filter import frame_key  # noqa: E402  (numeric field order, see there)
 TILE_W = 360  # tiles are decoded fields scaled to this width

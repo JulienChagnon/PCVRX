@@ -72,9 +72,9 @@ reference's or fewer than half its frames decode.
 
 ## Running a sweep
 
-Build the tools once (`cargo build --release -p openvrx-cli --target-dir
-target/main` in `host`: `bench.py` looks there, or pass another build with
-`--cli`), set the C5 once with `tools/c5cmd.py` (`tune`, `lanes`, `clk`, `gain`,
+Build the tools once (`cargo build --release -p openvrx-cli` in `host`: `bench.py`
+looks in `host/target/release`, or pass another build with `--cli`; `run.json`
+records which build was used), set the C5 once with `tools/c5cmd.py` (`tune`, `lanes`, `clk`, `gain`,
 `save`), put the C5 on its own power, plug in the FX2. A fixed-gain sweep
 needs the C5's gain loop off (`agc off`, then `save`); with it on, the
 sweep measures the whole receiver as it flies (`--gains auto`).
