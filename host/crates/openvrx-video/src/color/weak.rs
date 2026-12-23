@@ -60,6 +60,8 @@ const EDGE: usize = 8;
 const WIDE: usize = WeakColour::STEP * (P - 1) + 2 * EDGE;
 /// Lines looked ahead (and back) by the vertical smoothing.
 const REACH: usize = 8;
+/// Length of an NTSC line (s), the only standard with this colour.
+const LINE_S: f64 = 1.0 / 15_734.264;
 /// Bursts per phase reading.
 const GROUP: u32 = 16;
 /// C/N (dB) up to which this colour is shown alone, and from which the
@@ -74,6 +76,11 @@ const ECHO_S: f64 = 0.02;
 /// variance (rad^2) of the echoes' phase there.
 const DIP_DB: f64 = 12.0;
 const DIP_VAR: f64 = 0.5;
+/// Share of a turn against the average that is taken back. With much more the
+/// average would hold itself up and drift off.
+const TAKEN_BACK: f32 = 0.75;
+/// Swing of the lines' C/N (dB) from which that begins, and is in full use.
+const SWING_DB: (f32, f32) = (1.0, 2.5);
 
 /// Burst phase and frequency error in the receiver's time.
 #[derive(Clone, Debug)]
@@ -104,6 +111,9 @@ struct Reference {
     /// That power times the line's C/N, and the C/N (dB) over some fields.
     excess: f64,
     usual_db: f64,
+    /// Mean distance of the lines' C/N (dB) from it: a signal that comes and
+    /// goes has echoes, one from a cable or close by does not.
+    swing_db: f64,
 }
 
 impl Reference {
@@ -127,7 +137,8 @@ impl Reference {
             amp: 0.0,
             noise: 0.0,
             excess: 0.0,
-            usual_db: 0.0,
+            usual_db: f64::NAN,
+            swing_db: 0.0,
         }
     }
 
@@ -173,7 +184,11 @@ impl Reference {
         // Around a dip far below the usual C/N the echoes can turn the phase
         // by any amount within a few lines: what it was says little then.
         let db = 10.0 * cnr.max(1e-3).log10();
+        if self.usual_db.is_nan() {
+            self.usual_db = db;
+        }
         self.usual_db += (db - self.usual_db) / 2000.0;
+        self.swing_db += ((db - self.usual_db).abs() - self.swing_db) / 4000.0;
         if db < self.usual_db - DIP_DB {
             self.echo_var = self.echo_var.max(DIP_VAR);
         }
@@ -192,11 +207,11 @@ impl Reference {
             self.echo_var *= 1.0 - k;
         }
         if self.n == GROUP {
-            self.group(c, s, dt);
+            self.group(c, s);
         }
     }
 
-    fn group(&mut self, c: f64, s: f64, line_s: f64) {
+    fn group(&mut self, c: f64, s: f64) {
         let g = 1.0 / self.weight.max(1e-9);
         let (a, b) = (self.sum[0] * g, self.sum[1] * g);
         self.sum = [0.0; 2];
@@ -219,7 +234,9 @@ impl Reference {
         }
         if !self.locked {
             if self.groups > 12 && steady > 0.55 {
-                self.freq = self.turn[1].atan2(self.turn[0]) / (GROUP as f64 * line_s);
+                // (Not by the last line's own distance: that one may have the
+                // vertical blanking before it.)
+                self.freq = self.turn[1].atan2(self.turn[0]) / (GROUP as f64 * LINE_S);
                 self.phase = m[1].atan2(m[0]);
                 self.p = [1.0, 0.0, (TAU * 25.0).powi(2)];
                 self.echo = 0.0;
@@ -282,6 +299,13 @@ pub(crate) struct Weak {
     var: Vec<[f32; P]>,
     /// Share of points that changed over the last rows.
     changed: f32,
+    /// New rows against the average over the last rows: product (re, im) and
+    /// the power of both without their noise.
+    turned: Vec<[f32; 4]>,
+    /// Fields in the average.
+    age: Vec<f32>,
+    /// Lines with a reference to read their colour by.
+    known: Vec<bool>,
     seq: u64,
     /// Finished rows: what to show and how much of it (0 = composite colour).
     shown: Vec<Row>,
@@ -293,6 +317,27 @@ pub(crate) struct Weak {
     first: f32,
     scale: f32,
     turn: [f32; 2],
+}
+
+fast! {
+    /// A row `x` with noise power `nv` against the average at the same place:
+    /// product (re, im) and the power of both without their noise, all
+    /// weighted by the noise.
+    fn compare(x: &Row, nv: f32, mean: &Row, var: &[f32; P]) -> [f32; 4] {
+        let mut s = [[0.0f32; 8]; 4];
+        for b in 0..P / 8 {
+            for l in 0..8 {
+                let i = 8 * b + l;
+                let on = if var[i] < 0.2 { 1.0 } else { 0.0 };
+                let (p, q, c, d) = (x.re[i], x.im[i], mean.re[i], mean.im[i]);
+                s[0][l] += on * (p * c + q * d);
+                s[1][l] += on * (q * c - p * d);
+                s[2][l] += on * (p * p + q * q - nv);
+                s[3][l] += on * (c * c + d * d - var[i]);
+            }
+        }
+        s.map(|s| s.iter().sum::<f32>() / (nv + 0.02))
+    }
 }
 
 impl Weak {
@@ -309,6 +354,9 @@ impl Weak {
             mean: Vec::new(),
             var: Vec::new(),
             changed: 0.0,
+            turned: Vec::new(),
+            age: Vec::new(),
+            known: Vec::new(),
             seq: 0,
             shown: Vec::new(),
             weight: Vec::new(),
@@ -333,6 +381,8 @@ impl Weak {
             self.ratio = vec![0.0; lines];
             self.noise = vec![0.0; lines];
             self.weight = vec![0.0; lines];
+            self.age = vec![0.0; lines];
+            self.known = vec![false; lines];
         }
         // Fields that never came: the average is older than one field.
         let missed = seq.wrapping_sub(self.seq).min(64) as f32 - 1.0;
@@ -342,6 +392,12 @@ impl Weak {
             }
         }
         self.seq = seq;
+        // Lines that never come have nothing: not what the last field had.
+        self.ratio.fill(0.0);
+        self.weight.fill(0.0);
+        self.known.fill(false);
+        self.turned.clear();
+        self.turned.resize(lines, [0.0; 4]);
         self.done = 0;
         self.ready = 0;
         self.on = false;
@@ -380,10 +436,10 @@ impl Weak {
         let trust = self.reference.trust() as f32;
         let amp = self.reference.amp as f32;
         // Half the phase swing of a burst of 3 IRE at the usual deviation.
+        self.known[j] = self.reference.locked;
         if amp > 0.013 && trust > 3.5 && self.cn.is_finite() {
             self.weight[j] = (1.0 - smoothstep(FADE_DB.0, FADE_DB.1, self.cn)) * smoothstep(3.5, 5.0, trust);
-        }
-        if self.weight[j] == 0.0 {
+        } else {
             self.ratio[j] = 0.0;
         }
         if self.ratio[j] > 0.0 {
@@ -404,6 +460,7 @@ impl Weak {
             // averaged over 3.4 points).
             let gain = taps[0] * taps[0] + 2.0 * taps[1..].iter().map(|t| t * t).sum::<f32>();
             self.noise[j] = 3.4 * gain * 2.0 / self.ratio[j];
+            self.turned[j] = compare(&self.line[j], self.noise[j], &self.mean[j], &self.var[j]);
         }
     }
 
@@ -432,9 +489,12 @@ impl Weak {
                 break;
             }
             if j >= self.done {
+                self.known[j] = false;
                 self.weight[j] = 0.0;
             }
-            if self.weight[j] > 0.0 {
+            // On a strong signal it is not shown but still remembered: the next
+            // field may have a dip in the same place.
+            if self.known[j] {
                 if j + REACH >= self.done && !complete {
                     break;
                 }
@@ -442,8 +502,49 @@ impl Weak {
             } else {
                 // Out of use: what is remembered is no longer true.
                 self.var[j] = [1.0; P];
+                self.age[j] = 0.0;
             }
             self.ready += 1;
+        }
+    }
+
+    /// Turns the row `x` towards the average.
+    ///
+    /// Echoes turn the picture's colour and the burst by different angles, so
+    /// around a dip the burst alone gives a wrong hue. Where the rows show the
+    /// same colours as the fields before, only turned, most of the turn is
+    /// taken back; the rest lets a hue that really is another one come in.
+    fn align(&self, j: usize, x: &mut Row) {
+        // Nothing to take back on a steady signal, from a cable or close by.
+        let most = TAKEN_BACK * smoothstep(SWING_DB.0, SWING_DB.1, self.reference.swing_db as f32);
+        if most == 0.0 {
+            return;
+        }
+        let mut sum = [0.0f32; 4];
+        let first = j.saturating_sub(REACH);
+        for (i, t) in self.turned.iter().enumerate().take(self.done.min(j + REACH + 1)).skip(first) {
+            let w = (-0.5 * ((i as f32 - j as f32) / 4.0).powi(2)).exp();
+            for (o, t) in sum.iter_mut().zip(t) {
+                *o += w * t;
+            }
+        }
+        let [re, im, xx, mm] = sum;
+        if mm <= 0.0 {
+            return;
+        }
+        // (On weak rows the new power is mostly noise and says little.)
+        let xx = xx.clamp(0.5 * mm, 3.0 * mm);
+        let size = re.hypot(im);
+        // Alike, and enough colour for an angle: its variance is about 1 / mm.
+        let fit = smoothstep(0.5, 0.75, size / (xx * mm).sqrt()) * smoothstep(8.0, 30.0, mm);
+        // A young average is no judge of a hue yet.
+        let age = self.age[j];
+        let phi = -most * fit * (age / (age + 2.0)) * im.atan2(re);
+        let (sn, cs) = phi.sin_cos();
+        for i in 0..P {
+            let (a, b) = (x.re[i], x.im[i]);
+            x.re[i] = a * cs - b * sn;
+            x.im[i] = b * cs + a * sn;
         }
     }
 
@@ -465,6 +566,10 @@ impl Weak {
         // Variance of the smoothed row; without any signal the average runs on.
         let (gain, nv) = if sum > 0.0 { (1.0 / sum, power / (sum * sum)) } else { (0.0, 1e6) };
         let cut = smoothstep(0.25, 0.4, self.changed);
+        if sum > 0.0 {
+            self.align(j, &mut x);
+            self.age[j] = if cut > 0.5 { 0.0 } else { (self.age[j] + 1.0).min(30.0) };
+        }
         let share = update(&x, gain, nv, cut, &mut self.mean[j], &mut self.var[j]);
         self.changed += (share - self.changed) / 12.0;
         // At the weakest, leftover noise is wide enough to look like
@@ -839,6 +944,71 @@ mod tests {
             }
         }
         println!("weak colour: {:.3} ms per field, mixing into the frame {:.3} ms", best[0], best[1]);
+    }
+
+    /// Fields of one flat colour, the picture turned against the burst by
+    /// `turn(field, line)` degrees, at the C/N `cn(field, line)`; the angle
+    /// (degrees) remembered for line `at` after each field.
+    fn hues(count: u64, at: usize, swing: f64, cn: fn(u64, usize) -> f32, turn: fn(u64, usize) -> f64) -> Vec<f64> {
+        use openvrx_core::FieldParity;
+        let std = VideoStandard::Ntsc;
+        let p = std.params();
+        let k = Kernel::new(p, &Default::default());
+        let (mut noise, mut w) = (Noise(3), Weak::new());
+        let first = p.first_active_field_line(FieldParity::First);
+        (0..count)
+            .map(|s| {
+                let mut f = Field::new(std, s, FieldParity::First);
+                w.begin(s, p.active_lines_per_field as usize);
+                for n in 0..f.lines {
+                    let t = (s as f64 * 262.5 + n as f64) * LINE;
+                    let (db, power) = (cn(s, n), 2.0 * 10f64.powf(-0.1 * cn(s, n) as f64));
+                    let mut v = |a: f64, phase: f64| {
+                        let e = noise.pair(power);
+                        [(0.068 * (a * phase.cos() + e[0])) as f32, (0.068 * (a * phase.sin() + e[1])) as f32]
+                    };
+                    // The crystals differ by 330 Hz, and go on doing so along
+                    // the line.
+                    let dt = LINE / 910.0;
+                    let phase = |sample: f64| TAU * 330.0 * (t + sample * dt);
+                    let off = turn(s, n).to_radians();
+                    let uv = (0..P).map(|i| v(0.5, phase((WeakColour::FIRST + WeakColour::STEP * i) as f64) + off)).collect();
+                    f.weak_colour.push(WeakColour { t, dt, burst: v(1.0, phase(WeakColour::BURST)), uv });
+                    f.quality[n].cn_db = db;
+                    f.quality[n].flags = LineFlags(0);
+                }
+                for n in 0..f.lines {
+                    w.reference.swing_db = swing;
+                    w.step(&f, n, first, &k);
+                    w.advance(false);
+                }
+                w.advance(true);
+                let r = &w.mean[at];
+                (r.im.iter().sum::<f32>() as f64).atan2(r.re.iter().sum::<f32>() as f64).to_degrees()
+            })
+            .collect()
+    }
+
+    /// A strong signal, then a dip in which echoes turn the picture's colour
+    /// but not the burst: the hue from before the dip stays.
+    #[test]
+    fn hue_holds_through_a_dip() {
+        let dip = |s: u64, n: usize| if s >= 60 && (100..180).contains(&n) { 5.0 } else { 24.0 };
+        let turn = |s: u64, n: usize| if s >= 60 && (100..180).contains(&n) { 40.0 } else { 0.0 };
+        let with = hues(66, 120, 4.0, dip, turn);
+        let without = hues(66, 120, 0.0, dip, turn);
+        println!("hue in the dip: {:.1?} degrees off, {:.1?} by the burst alone", &with[58..], &without[58..]);
+        // After four fields, longer than most dips.
+        assert!(without[63] > 15.0, "the dip no longer turns the hue, so this tests nothing");
+        assert!(with[63].abs() < 0.5 * without[63], "held back too little");
+    }
+
+    /// A hue that really is another one comes in within about half a second.
+    #[test]
+    fn a_new_hue_is_not_held_back_for_long() {
+        let h = hues(120, 120, 4.0, |_, _| 14.0, |s, _| if s >= 60 { 40.0 } else { 0.0 });
+        println!("after a change by 40 degrees: {:?}", (60..120).step_by(6).map(|s| h[s].round()).collect::<Vec<_>>());
+        assert!(h[59].abs() < 3.0 && h[95] > 25.0 && h[119] > 34.0, "{:?}", &h[59..]);
     }
 
     fn flat(re: f32) -> Row {
