@@ -1699,10 +1699,11 @@ impl Tbc {
         let fl = ((vframe as u64 - 1 + (self.line_n - vline)) % lpf) as u16 + 1;
         if let Some(prev) = self.last_vsync {
             let d = vline - prev;
-            let ok = d == par.lines_per_field[0] as u64 || d == par.lines_per_field[1] as u64;
-            if ok {
+            if whole_fields(d, par.lines_per_field) {
                 self.vsync_bad = 0;
-                self.report.field_lines = d as u32;
+                if d < lpf {
+                    self.report.field_lines = d as u32;
+                }
             } else {
                 self.vsync_bad += 1;
             }
@@ -2561,5 +2562,51 @@ mod color_tests {
         let spec = SigSpec { burst: false, ..spec };
         let (fired, n) = color_fires(&lines_for(spec, 300_000));
         assert!(2 * fired > n, "only {fired} of {n} lines fired COLOR with the burst removed");
+    }
+}
+
+/// Whether `d` lines are a whole number of fields of the standard.
+fn whole_fields(d: u64, lines_per_field: [u16; 2]) -> bool {
+    let [a, b] = lines_per_field.map(u64::from);
+    let rest = d % (a + b);
+    d > 0 && (rest == 0 || rest == a || rest == b)
+}
+
+#[cfg(test)]
+mod vsync_tests {
+    use super::*;
+    use crate::testsig::{SigGen, SigSpec};
+    use crate::{RxDsp, RxDspConfig};
+
+    #[test]
+    fn only_whole_fields_fit_the_standard() {
+        let ntsc = VideoStandard::Ntsc.params().lines_per_field;
+        for d in [262, 263, 525, 787, 788, 1050, 1312, 1575] {
+            assert!(whole_fields(d, ntsc), "{d}");
+        }
+        for d in [0, 1, 261, 264, 312, 313, 524, 526, 625, 937] {
+            assert!(!whole_fields(d, ntsc), "{d}");
+        }
+    }
+
+    /// A fade over every second vertical sync, many times in a row, does not
+    /// cost the lock: no line is missing.
+    #[test]
+    fn hidden_vertical_syncs_do_not_end_the_lock() {
+        let spec = SigSpec { cn_db: Some(20.0), ..SigSpec::default() };
+        let mut gen = SigGen::new(spec.clone());
+        let mut dsp = RxDsp::new(0, RxDspConfig { sample_format: spec.sample_format.clone(), ..RxDspConfig::default() });
+        let (line, mut lines) = (gen.line_samples(), Vec::new());
+        let n = line as usize;
+        for k in 0..12 * 525 {
+            let at = k as f64 * n as f64 / line;
+            let hidden = at > 1050.0 && (258.0..274.0).contains(&(at % 525.0));
+            gen.set_cn(Some(if hidden { -25.0 } else { 20.0 }));
+            let c = gen.next(n);
+            dsp.push_bytes(&c.bytes, 0, &mut lines);
+        }
+        assert!(lines.len() > 11 * 525, "only {} lines", lines.len());
+        let hole = lines.windows(2).skip(525).map(|w| (w[1].src_position - w[0].src_position) / line).fold(0.0, f64::max);
+        assert!(hole < 1.5, "{hole:.1} lines without a picture");
     }
 }
