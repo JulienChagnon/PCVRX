@@ -73,6 +73,7 @@ its own power with the settings it saved, so tell the app what those are:
 | R | start/stop recording |
 | M | start/stop video recording (MP4 of view 1, needs ffmpeg) |
 | B | the recordings page: play videos, run tools on a recording |
+| K | patches too broken to repair: solid dark, speckle or smooth grey |
 | H | HD3 mode |
 | V | 1, 2 or 4 views |
 | A | aspect (fit, fill, stretch) |
@@ -94,7 +95,7 @@ the C5's USB is plugged in; the settings panel's channel and gain controls do
 nothing in that mode (change them on the C5, below).
 
 The OSD shows the picture mode at the top left at all times (amber for raw,
-teal for the cleaned modes, amber with a warning when plugin mode has no
+teal for the cleaned modes, amber with a warning when the GPU model mode has no
 plugin loaded). A mode change also shows a strip near the bottom of the
 window with the mode's description for under two seconds.
 
@@ -146,15 +147,26 @@ jobs strip at the bottom of the page, with a progress bar when the tool
 prints a percentage; Stop ends one, a finished one's Play opens its output.
 Closing the app stops running tools.
 
-Picture modes (the arrow keys, Esc menu or Tab, video): `raw` (demodulation,
-sync and bob only), `low_latency` (the default: comb filter, repair,
-edge-directed deinterlace), `balanced` (plus a light temporal denoise),
-`quality` (3D comb, motion-compensated denoise), `learned` (the raw picture
-through a learned denoise filter on the GPU) and `plugin` (a filter plugin
-library, `--plugin`). The learned filter reads only the current and the two
-previous fields, so it adds no delay; the app picks the filter that matches
-the steady OSD setting (I). The arrow keys step through the list and wrap
-around, so raw is one key away from low latency and from plugin.
+Picture modes (the arrow keys, Esc menu or Tab, video):
+
+- Raw (`raw`): demodulation, sync and bob only, the fastest. Nothing is
+  repaired, so breakup shows as it is.
+- Linear (`linear`, the default): a fitted linear denoise filter on whatever
+  GPU draws the window. It reads only the current and the two previous
+  fields, so it adds no delay; the app picks the filter that matches the
+  steady OSD setting (I).
+- GPU model (`plugin`): a model loaded as a filter plugin library
+  (`--plugin`, or `video.plugin_path` in the settings file).
+
+Settings saved with one of the older modes (`low_latency`, `balanced`,
+`quality`, `learned`) load as Linear.
+
+In a deep fade some patches are too broken to repair. In the GPU model mode, K
+(or Tab, video, "Broken patches") picks how the patches the plugin reports it
+is not sure about are shown: solid dark (the default: calm, but a bright area
+can turn dark), speckle (the breakup as black and white flecks) or smooth grey
+(a soft patch without detail). A plugin that reports nothing looks the same in
+all three. Raw and Linear do not repair, so K changes nothing there.
 
 ## The C5 radio head (`tools/c5cmd.py`, `tools/flash.py`)
 

@@ -12,9 +12,18 @@
 //!   same-parity field where the surrounding lines show no motion, else
 //!   spatially; when no spatial source exists the past field is used as a
 //!   best effort.
+//! - C3 streaks in weak areas: where most of the line around a sample is
+//!   graded `weak_damage` or worse, the neighbouring lines are no safer than
+//!   the line itself, and copying one of them spreads its streaks. There a
+//!   sample that stands out of the lines above and below and of the median
+//!   of the five lines around it is replaced by that median, and so are the
+//!   marked samples that take no past fill. The median comes from the
+//!   current field only, so it never shows an old picture. Where most of
+//!   the area is broken the median fails too; `dense` picks the look there.
 //!
 //! Safety rules:
-//! - Only samples at or above `min_damage` in the mask are ever modified.
+//! - Only samples at or above `min_damage` in the mask are ever modified,
+//!   and in weak areas those at or above `weak_damage`.
 //! - Filling from the past is limited per region (blocks of 16 field lines
 //!   x 64 samples): a block may be filled from the past for at most
 //!   `max_past_fields` consecutive fields. After that the raw picture shows
@@ -30,6 +39,7 @@ use openvrx_core::{YuvField, VideoStandard};
 use crate::util::RowsMut;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -38,6 +48,40 @@ pub const BLOCK_LINES: usize = 16;
 pub const BLOCK_WIDTH: usize = 64;
 /// Lines below a line that must be decoded before it can be repaired.
 pub const LOOKAHEAD: usize = 2;
+
+/// What a dense patch looks like: a weak area so broken that the median of
+/// its lines is as likely to be a streak as the picture.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DensePatches {
+    /// The median all the same. Calm, but mostly dark whatever is there.
+    #[default]
+    Dark,
+    /// No median: the breakup shows as black and white flecks.
+    Speckle,
+    /// The local mean: a soft patch without detail.
+    Grey,
+}
+
+impl DensePatches {
+    pub const ALL: [DensePatches; 3] = [DensePatches::Dark, DensePatches::Speckle, DensePatches::Grey];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DensePatches::Dark => "Solid dark",
+            DensePatches::Speckle => "Speckle",
+            DensePatches::Grey => "Smooth grey",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DensePatches::Dark => DensePatches::Speckle,
+            DensePatches::Speckle => DensePatches::Grey,
+            DensePatches::Grey => DensePatches::Dark,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +101,20 @@ pub struct RepairConfig {
     /// Mean absolute Y difference (0..1) below which a neighbourhood is
     /// static, on top of the noise allowance.
     pub motion_threshold: f32,
+    /// C3 streak concealment in weak areas.
+    pub weak: bool,
+    /// Lowest damage value that counts towards a weak area. Below
+    /// `min_damage`: the signal is weak there, the sample may still be good.
+    pub weak_damage: u8,
+    /// Luma distance (0..1) from the local median that makes a sample of a
+    /// weak area a streak.
+    pub weak_threshold: f32,
+    /// Line C/N (dB) at or above which nothing on the line is weak: FM noise
+    /// only breaks into streaks near the threshold, and on a better line the
+    /// grade means fine picture detail.
+    pub weak_max_cn_db: f32,
+    /// The look of the patches too broken for the median.
+    pub dense: DensePatches,
 }
 
 impl Default for RepairConfig {
@@ -69,6 +127,11 @@ impl Default for RepairConfig {
             bad_line_fraction: 0.5,
             max_past_fields: 3,
             motion_threshold: 0.02,
+            weak: true,
+            weak_damage: damage::NOISY,
+            weak_threshold: 0.15,
+            weak_max_cn_db: 8.0,
+            dense: DensePatches::Dark,
         }
     }
 }
@@ -309,6 +372,92 @@ struct LineCtx<'a> {
     lines_avail: usize,
 }
 
+/// Samples each side of a sample that decide whether its area is weak.
+const WEAK_REACH: usize = 16;
+/// Sideways distance of the median's outer columns: far enough apart that
+/// the narrowed video band has not already smeared the same noise over them.
+const MEDIAN_STEP: usize = 5;
+/// Samples the lane-wise median works on at once.
+pub(crate) const LANES: usize = 8;
+/// Mean step in luma from a line to the next where a patch starts to count
+/// as dense, and where it fully does. Streaks are one line tall, so they
+/// raise it far more than picture detail does.
+const DENSE_ROUGH: (f32, f32) = (0.16, 0.24);
+/// Samples each side that the roughness and the local mean are taken over.
+const DENSE_REACH: usize = 24;
+
+/// The dense patches of one line.
+struct Dense {
+    /// 0: not dense, 1: fully, in between at the rim of a patch.
+    weight: Vec<f32>,
+    /// Local mean (Y, U, V).
+    mean: Vec<[f32; 3]>,
+}
+
+impl Dense {
+    /// `c` moved towards the local mean by the weight at x.
+    fn soften(&self, x: usize, c: (f32, f32, f32)) -> (f32, f32, f32) {
+        let (k, m) = (self.weight[x], self.mean[x]);
+        (c.0 + (m[0] - c.0) * k, c.1 + (m[1] - c.1) * k, c.2 + (m[2] - c.2) * k)
+    }
+}
+
+/// One line of a field with weak areas.
+struct WeakLine {
+    /// The sample lies in a weak area (and `y` holds a value there).
+    area: Vec<bool>,
+    /// Luma median of the five lines around it, three samples from each.
+    y: Vec<f32>,
+    /// U and V medians of the five lines, at the same samples as `y`.
+    u: Vec<f32>,
+    v: Vec<f32>,
+    /// The five lines, those outside the picture replaced by the nearest.
+    rows: [usize; 5],
+    /// Dense patches to soften (`DensePatches::Grey` only).
+    dense: Option<Dense>,
+}
+
+impl WeakLine {
+    /// The replacement (Y, U, V) for sample x.
+    fn fill(&self, x: usize) -> (f32, f32, f32) {
+        (self.y[x], self.u[x], self.v[x])
+    }
+}
+
+/// Lane-wise median of an odd number of rows (at least 3). Forgetful
+/// selection: the smallest and the largest of any n / 2 + 2 of the n values
+/// cannot be the median, so drop them, take in the next value and repeat.
+pub(crate) fn median<const N: usize>(mut c: [[f32; LANES]; N]) -> [f32; LANES] {
+    #[inline(always)]
+    fn order<const N: usize>(c: &mut [[f32; LANES]; N], a: usize, b: usize) {
+        let (p, q) = (c[a], c[b]);
+        for i in 0..LANES {
+            c[a][i] = if p[i] < q[i] { p[i] } else { q[i] };
+            c[b][i] = if p[i] < q[i] { q[i] } else { p[i] };
+        }
+    }
+    let (mut lo, mut hi) = (0, (N / 2 + 2).min(N));
+    let mut next = hi;
+    loop {
+        for k in lo + 1..hi {
+            order(&mut c, lo, k);
+        }
+        for k in lo + 1..hi - 1 {
+            order(&mut c, k, hi - 1);
+        }
+        lo += 1;
+        hi -= 1;
+        if hi - lo == 1 {
+            return c[lo];
+        }
+        if next < N {
+            c[hi] = c[next];
+            next += 1;
+            hi += 1;
+        }
+    }
+}
+
 enum Fill {
     Temporal,
     Spatial,
@@ -325,7 +474,11 @@ impl LineCtx<'_> {
         let thr = self.cfg.min_damage;
         let mut st = RepairStats::default();
         let mut blocks = Vec::new();
+        let weak = if self.cfg.weak { self.weak_line(j) } else { None };
         let count = d.iter().filter(|&&v| v >= thr).count();
+        if let Some(m) = &weak {
+            st.spatial_samples += self.fill_streaks(j, m, [&mut *y, &mut *u, &mut *v], d);
+        }
         if count == 0 {
             return (st, blocks);
         }
@@ -343,14 +496,15 @@ impl LineCtx<'_> {
         let q = &self.src.quality[j];
         let sigma = if q.noise_ire.is_finite() { (q.noise_ire / 100.0).min(0.3) } else { 0.02 };
         // Process damaged runs.
+        let src_d = &self.src.damage[j * w..(j + 1) * w];
         let mut x = 0;
         while x < w {
-            if d[x] < thr {
+            if src_d[x] < thr {
                 x += 1;
                 continue;
             }
             let rs = x;
-            while x < w && d[x] >= thr {
+            while x < w && src_d[x] >= thr {
                 x += 1;
             }
             let run = rs..x;
@@ -361,9 +515,20 @@ impl LineCtx<'_> {
                     .prev
                     .map(|p| p.damage[j * w + xx] < thr)
                     .unwrap_or(false);
-                let spatial = self.spatial(j, xx, run.clone());
+                let mut spatial = self.spatial(j, xx, run.clone());
                 // Decide what we would like to use.
                 let want_past = temporal_ok && (static_state == Some(true) || (bad_line && spatial.is_none()));
+                // The median instead of a neighbour in a weak area, and where
+                // there is no neighbour: inside a gap of lost lines it still
+                // reaches the lines at the edges.
+                if let Some(m) = &weak {
+                    if m.y[xx].is_finite() && (m.area[xx] || spatial.is_none()) {
+                        spatial = Some(m.fill(xx));
+                    }
+                    if let (Some(g), Some(s)) = (&m.dense, spatial) {
+                        spatial = Some(g.soften(xx, s));
+                    }
+                }
                 let mut fill = None;
                 if want_past {
                     if !blocks.contains(&block) {
@@ -401,6 +566,199 @@ impl LineCtx<'_> {
             }
         }
         (st, blocks)
+    }
+
+    /// The weak areas of line j and its local medians, None when the line has
+    /// neither a weak area nor lost samples.
+    fn weak_line(&self, j: usize) -> Option<WeakLine> {
+        let w = self.src.width;
+        let s = self.src;
+        let lines = s.lines.min(self.lines_avail);
+        let row = &s.damage[j * w..(j + 1) * w];
+        // Most of the samples within WEAK_REACH must be weak: a grade on a few
+        // samples alone is more often fine picture detail than a weak signal.
+        // Nor may the marks fill the window: a solid marked run is a dropout,
+        // which the lines around it fill better.
+        let is_weak = |v: u8| v >= self.cfg.weak_damage && v < damage::LOST;
+        let is_mark = |v: u8| v >= self.cfg.min_damage && v < damage::SEVERE;
+        let mut area = vec![false; w];
+        // Weak however many marks: where a dense patch may be.
+        let mut any_weak = vec![false; w];
+        let (mut weak, mut marks) = (0usize, 0usize);
+        // An unknown C/N (NaN) is not below the limit: no weak area.
+        let end = if s.quality[j].cn_db < self.cfg.weak_max_cn_db { w + WEAK_REACH } else { 0 };
+        for x in 0..end {
+            if x < w {
+                weak += is_weak(row[x]) as usize;
+                marks += is_mark(row[x]) as usize;
+            }
+            if x > 2 * WEAK_REACH {
+                let gone = row[x - 2 * WEAK_REACH - 1];
+                weak -= is_weak(gone) as usize;
+                marks -= is_mark(gone) as usize;
+            }
+            // The window is now centred on x - WEAK_REACH.
+            if x >= WEAK_REACH {
+                let c = x - WEAK_REACH;
+                any_weak[c] = weak > WEAK_REACH && row[c] < damage::LOST;
+                area[c] = any_weak[c] && marks <= 3 * WEAK_REACH / 2;
+            }
+        }
+        let dense_on = self.cfg.dense != DensePatches::Dark && any_weak.contains(&true);
+        if !area.contains(&true) && !row.contains(&damage::LOST) && !dense_on {
+            return None;
+        }
+        let rows: [usize; 5] = std::array::from_fn(|k| (j + k).saturating_sub(2).min(lines - 1));
+        // Their luma, lost samples taken from the nearest line that has one.
+        let lum: Vec<Cow<[f32]>> = rows
+            .iter()
+            .map(|&r| {
+                let y = &s.y[r * w..(r + 1) * w];
+                let dr = &s.damage[r * w..(r + 1) * w];
+                if !dr.contains(&damage::LOST) {
+                    return y.into();
+                }
+                let mut o = y.to_vec();
+                for x in 0..w {
+                    if dr[x] == damage::LOST {
+                        o[x] = rows
+                            .iter()
+                            .filter(|&&q| s.damage[q * w + x] < damage::LOST)
+                            .min_by_key(|&&q| q.abs_diff(r))
+                            .map_or(f32::NAN, |&q| s.y[q * w + x]);
+                    }
+                }
+                o.into()
+            })
+            .collect();
+        let mut dense = dense_on.then(|| self.dense(&lum, &rows, &any_weak));
+        if self.cfg.dense == DensePatches::Speckle {
+            if let Some(g) = dense.take() {
+                for (a, k) in area.iter_mut().zip(&g.weight) {
+                    *a &= *k < 0.5;
+                }
+            }
+        }
+        let mut y = vec![f32::NAN; w];
+        let (mut u, mut v) = (vec![0.0; w], vec![0.0; w]);
+        for x in (0..w).step_by(LANES) {
+            let n = LANES.min(w - x);
+            if !area[x..x + n].contains(&true) && !row[x..x + n].contains(&damage::LOST) {
+                continue;
+            }
+            let mut c = [[0f32; LANES]; 15];
+            let inside = x >= MEDIAN_STEP && x + LANES + MEDIAN_STEP <= w;
+            for (l, c) in lum.iter().zip(c.chunks_exact_mut(3)) {
+                // Away from the edges, on a line with no lost samples: copy.
+                if let (true, Cow::Borrowed(l)) = (inside, l) {
+                    c[0].copy_from_slice(&l[x - MEDIAN_STEP..][..LANES]);
+                    c[1].copy_from_slice(&l[x..][..LANES]);
+                    c[2].copy_from_slice(&l[x + MEDIAN_STEP..][..LANES]);
+                    continue;
+                }
+                for i in 0..n {
+                    let mid = l[x + i];
+                    let side = |v: f32| if v.is_nan() { mid } else { v };
+                    c[0][i] = side(l[(x + i).saturating_sub(MEDIAN_STEP)]);
+                    c[1][i] = mid;
+                    c[2][i] = side(l[(x + i + MEDIAN_STEP).min(w - 1)]);
+                }
+            }
+            y[x..x + n].copy_from_slice(&median(c)[..n]);
+            for (o, p) in [(&mut u, &s.u), (&mut v, &s.v)] {
+                let mut c = [[0f32; LANES]; 5];
+                for (c, r) in c.iter_mut().zip(rows) {
+                    c[..n].copy_from_slice(&p[r * w + x..r * w + x + n]);
+                }
+                o[x..x + n].copy_from_slice(&median(c)[..n]);
+            }
+        }
+        Some(WeakLine { area, y, u, v, rows, dense })
+    }
+
+    /// The dense patches among the weak samples of a line, from the luma of
+    /// the five lines around it.
+    fn dense(&self, lum: &[Cow<[f32]>], rows: &[usize; 5], weak: &[bool]) -> Dense {
+        let w = self.src.width;
+        // Per column: is it usable, roughness, Y, U, V.
+        let mut col = vec![[0f32; 5]; w];
+        for (x, c) in col.iter_mut().enumerate() {
+            let y: [f32; 5] = std::array::from_fn(|k| lum[k][x].clamp(0.0, 1.0));
+            if y.iter().any(|v| v.is_nan()) {
+                continue; // lost on all five lines
+            }
+            let mean = |p: &[f32]| rows.iter().map(|&r| p[r * w + x]).sum::<f32>() / 5.0;
+            let rough = y.windows(2).map(|p| (p[1] - p[0]).abs()).sum::<f32>() / 4.0;
+            *c = [1.0, rough, y.iter().sum::<f32>() / 5.0, mean(&self.src.u), mean(&self.src.v)];
+        }
+        let mut g = Dense { weight: vec![0.0; w], mean: vec![[0.0; 3]; w] };
+        // f64: the running sum must not depend on what went through it.
+        let mut sum = [0f64; 5];
+        for x in 0..w + DENSE_REACH {
+            if x < w {
+                for (s, c) in sum.iter_mut().zip(col[x]) {
+                    *s += c as f64;
+                }
+            }
+            if x > 2 * DENSE_REACH {
+                for (s, c) in sum.iter_mut().zip(col[x - 2 * DENSE_REACH - 1]) {
+                    *s -= c as f64;
+                }
+            }
+            if x >= DENSE_REACH && weak[x - DENSE_REACH] && sum[0] > 0.5 {
+                let c = x - DENSE_REACH;
+                let m = sum.map(|s| (s / sum[0]) as f32);
+                g.weight[c] = ((m[1] - DENSE_ROUGH.0) / (DENSE_ROUGH.1 - DENSE_ROUGH.0)).clamp(0.0, 1.0);
+                g.mean[c] = [m[2], m[3], m[4]];
+            }
+        }
+        g
+    }
+
+    /// Replaces the unmarked samples of line j's weak areas that stand out of
+    /// their surroundings (the marked ones are filled as damage). Returns how
+    /// many.
+    fn fill_streaks(&self, j: usize, m: &WeakLine, out: [&mut [f32]; 3], d: &mut [u8]) -> u64 {
+        let w = self.src.width;
+        let sy = &self.src.y[j * w..(j + 1) * w];
+        let sd = &self.src.damage[j * w..(j + 1) * w];
+        let [y, u, v] = out;
+        // Compared as displayed: noise beyond black or white is not visible.
+        let shown = |v: f32| v.clamp(0.0, 1.0);
+        // A streak is thin: it stands out of one of the two lines above and
+        // of one of the two below, the same way as out of the median. Picture
+        // detail four lines tall or more never does; thinner detail can.
+        let line = |k: usize| &self.src.y[m.rows[k] * w..(m.rows[k] + 1) * w];
+        let (l0, l1, l3, l4, my) = (line(0), line(1), line(3), line(4), &m.y[..w]);
+        let mut far = vec![false; w];
+        for (x, far) in far.iter_mut().enumerate() {
+            let c = shown(sy[x]);
+            let off = c - shown(my[x]);
+            let side = if off < 0.0 { -1.0 } else { 1.0 };
+            let out_of = |v: f32| (c - shown(v)) * side > self.cfg.weak_threshold;
+            // `|` and `&`, not `||` and `&&`: no branches, so it vectorises.
+            *far = (off * side > self.cfg.weak_threshold) & (out_of(l0[x]) | out_of(l1[x])) & (out_of(l3[x]) | out_of(l4[x]));
+        }
+        let mut filled = 0;
+        for x in 0..w {
+            if sd[x] < self.cfg.weak_damage || sd[x] >= self.cfg.min_damage {
+                continue;
+            }
+            // The flanks of a streak, still under the threshold, go with it.
+            let streak = m.area[x] && far[x.saturating_sub(2)..(x + 3).min(w)].contains(&true);
+            if streak {
+                (y[x], u[x], v[x]) = m.fill(x);
+            }
+            let soft = m.dense.as_ref().filter(|g| g.weight[x] > 0.0);
+            if let Some(g) = soft {
+                (y[x], u[x], v[x]) = g.soften(x, (y[x], u[x], v[x]));
+            }
+            if streak || soft.is_some() {
+                d[x] = d[x].max(damage::REPAIRED);
+                filled += 1;
+            }
+        }
+        filled
     }
 
     /// Some(true) when the neighbourhood of `run` on line j matches the
@@ -530,5 +888,36 @@ impl LineCtx<'_> {
             ));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::Rng;
+
+    fn check<const N: usize>(rng: &mut Rng) {
+        for _ in 0..200 {
+            let mut c = [[0f32; LANES]; N];
+            for v in c.iter_mut().flatten() {
+                // Few distinct values, so ties are common.
+                *v = rng.below(20) as f32;
+            }
+            let want: [f32; LANES] = std::array::from_fn(|i| {
+                let mut s: Vec<f32> = c.iter().map(|r| r[i]).collect();
+                s.sort_by(f32::total_cmp);
+                s[N / 2]
+            });
+            assert_eq!(median(c), want, "{N} values");
+        }
+    }
+
+    #[test]
+    fn median_matches_a_sort() {
+        let mut rng = Rng::new(1);
+        check::<3>(&mut rng);
+        check::<5>(&mut rng);
+        check::<9>(&mut rng);
+        check::<15>(&mut rng);
     }
 }

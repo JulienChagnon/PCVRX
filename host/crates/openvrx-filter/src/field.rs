@@ -79,6 +79,9 @@ pub struct FieldBuffers {
     pub v: Vec<f32>,
     /// Output Y, U, V.
     pub out: [Vec<f32>; 3],
+    /// How sure the plugin is of each output sample, 0..1 (1 where it does
+    /// not say).
+    pub conf: Vec<f32>,
     aux: Vec<Aux>,
     pub meta: FieldMeta,
 }
@@ -97,6 +100,8 @@ impl FieldBuffers {
         for o in &mut self.out {
             o.resize(w * h, 0.0);
         }
+        self.conf.clear();
+        self.conf.resize(w * h, 1.0);
         self.meta = meta;
         let mut k = 0;
         for name in aux {
@@ -160,10 +165,11 @@ impl FieldBuffers {
             out_v: ov.as_mut_ptr(),
             field_index: self.meta.index,
             parity: self.meta.parity,
-            flags: self.meta.flags,
+            flags: self.meta.flags | abi::OPENVRX_FIELD_HAS_CONFIDENCE,
             cn_db: self.meta.cn_db,
             n_aux: planes.len() as u32,
             aux: if planes.is_empty() { std::ptr::null() } else { planes.as_ptr() },
+            out_conf: self.conf.as_mut_ptr(),
         }
     }
 
@@ -175,6 +181,7 @@ impl FieldBuffers {
             && self.y.len() == n
             && self.u.len() == n
             && self.v.len() == n
+            && self.conf.len() == n
             && self.out.iter().all(|o| o.len() == n)
     }
 
@@ -355,7 +362,9 @@ mod tests {
         let mut scratch = Vec::new();
         let a = b.abi_field(&mut scratch);
         assert_eq!((a.width, a.height, a.stride, a.cwidth, a.cheight, a.cstride), (8, 4, 8, 8, 4, 8));
-        assert_eq!((a.field_index, a.parity, a.flags, a.cn_db), (7, 1, 3, 9.5));
+        let flags = 3 | abi::OPENVRX_FIELD_HAS_CONFIDENCE;
+        assert_eq!((a.field_index, a.parity, a.flags, a.cn_db), (7, 1, flags, 9.5));
+        assert_eq!(unsafe { *a.out_conf }, 1.0);
         assert_eq!(a.n_aux, 2);
         let planes = unsafe { a.aux() };
         assert_eq!(unsafe { planes[0].name() }.to_str().unwrap(), "damage");

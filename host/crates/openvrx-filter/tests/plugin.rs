@@ -123,15 +123,16 @@ fn live_filter_shows_the_plugin_picture_in_time() {
     let out = lf.field(&f0, true).expect("in time").clone();
     let d = abi::OPENVRX_FIELD_DISCONTINUITY as f32;
     let s = abi::OPENVRX_FIELD_STEADY_OSD as f32;
+    let c = abi::OPENVRX_FIELD_HAS_CONFIDENCE as f32;
     // index, flags, parity (NTSC's second field is the top one), C/N, two
     // side planes, damage[0] / 255, size, names as asked, create thread.
-    assert_eq!(&out.y[..10], &[0.0, d + s, 0.0, 12.0, 2.0, 0.0, 16.0, 8.0, 1.0, 1.0]);
+    assert_eq!(&out.y[..10], &[0.0, d + s + c, 0.0, 12.0, 2.0, 0.0, 16.0, 8.0, 1.0, 1.0]);
     assert_eq!(&out.y[11..], &f0.y[11..]);
     assert_eq!(out.u, f0.u);
     assert_eq!(out.damage, f0.damage);
     let f1 = picture(16, 8, 42);
     let out = lf.field(&f1, false).expect("in time");
-    assert_eq!(&out.y[..3], &[1.0, 0.0, 1.0]);
+    assert_eq!(&out.y[..3], &[1.0, c, 1.0]);
     let r = lf.report();
     assert_eq!(r.phase, ReportPhase::Ready);
     assert_eq!((r.fields, r.shown, r.late), (2, 2, 0));
@@ -192,9 +193,30 @@ fn mailbox_skips_and_flags_the_next_field() {
     let (b, o) = inst.wait(2, Instant::now() + Duration::from_secs(3)).expect("field 2");
     assert_eq!(o, Outcome::Written);
     assert_eq!(b.out[0][0], 2.0);
-    assert_eq!(b.out[0][1], abi::OPENVRX_FIELD_DISCONTINUITY as f32);
+    let flags = abi::OPENVRX_FIELD_DISCONTINUITY | abi::OPENVRX_FIELD_HAS_CONFIDENCE;
+    assert_eq!(b.out[0][1], flags as f32);
     assert_eq!(inst.stats().skipped, 1);
     assert_eq!(inst.stats().timing.count, 2);
+}
+
+#[test]
+fn confidence_comes_with_the_picture() {
+    let mut lf = LiveFilter::start(&fixture(), r#"{"unsure_below":0.5}"#, 2000.0);
+    assert!(matches!(lf.wait_ready(READY), Phase::Ready(_)));
+    for seq in 0..3 {
+        let f = picture(8, 4, seq);
+        let (out, conf) = lf.field_conf(&f, false).expect("in time");
+        assert_eq!(out.y, f.y);
+        assert_eq!(conf, [[1.0; 16], [0.0; 16]].concat());
+    }
+    // A plugin that does not write it is sure of everything, also in a
+    // buffer another field has used.
+    let mut quiet = LiveFilter::start(&fixture(), "", 2000.0);
+    assert!(matches!(quiet.wait_ready(READY), Phase::Ready(_)));
+    for seq in 0..3 {
+        let (_, conf) = quiet.field_conf(&picture(8, 4, seq), false).expect("in time");
+        assert_eq!(conf, [1.0; 32]);
+    }
 }
 
 #[test]

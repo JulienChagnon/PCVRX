@@ -20,6 +20,7 @@
 //!   compensated.
 //! - [`denoise`]: past-only motion-gated recursive filter (optionally
 //!   motion compensated) and a light spatial filter.
+//! - [`unsure`]: the look of the patches a filter plugin is not sure about.
 //! - [`pipeline`]: the composed, configurable, streaming pipeline.
 //! - [`encoder`], [`testgen`], [`metrics`]: composite encoder, test
 //!   pictures and quality measures for tests and tools.
@@ -39,6 +40,7 @@ pub mod motion;
 pub mod pipeline;
 pub mod repair;
 pub mod testgen;
+pub mod unsure;
 pub mod util;
 
 pub use assembler::FieldAssembler;
@@ -48,4 +50,4 @@ pub use deinterlace::{DeinterlaceMethod, Deinterlacer};
 pub use denoise::{DenoiseConfig, Denoiser, TemporalMode};
 pub use encoder::{CompositeEncoder, EncoderConfig};
 pub use pipeline::{PipelineOutput, StageTimings, VideoConfig, VideoPipeline};
-pub use repair::{RepairConfig, Repairer};
+pub use repair::{DensePatches, RepairConfig, Repairer};

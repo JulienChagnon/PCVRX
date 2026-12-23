@@ -335,7 +335,7 @@ impl OpenvrxApp {
     fn preset_note(&self) -> Option<&'static str> {
         let v = &self.settings.video;
         if v.preset == crate::settings::VideoPreset::Plugin && v.plugin_path.is_none() {
-            Some("no plugin set (video.plugin_path, or --plugin): the raw pipeline shows")
+            Some("no model set (video.plugin_path, or --plugin): the raw picture shows")
         } else {
             None
         }
@@ -484,6 +484,7 @@ impl OpenvrxApp {
                 self.set_preset(p, -1);
             }
             Action::SteadyOsd => self.settings.video.steady_osd = !self.settings.video.steady_osd,
+            Action::DensePatches => self.settings.video.dense_patches = self.settings.video.dense_patches.next(),
             Action::Hd3 => d.hd3_mode = !d.hd3_mode,
             Action::Layout => d.layout = d.layout.next(),
             Action::PresentMode => d.present_mode = d.present_mode.next(),
@@ -607,6 +608,7 @@ impl OpenvrxApp {
             Action::Damage => RowState::On(d.damage_overlay),
             Action::Preset => RowState::Value(v.preset.title().to_string()),
             Action::SteadyOsd => RowState::On(v.steady_osd),
+            Action::DensePatches => RowState::Value(v.dense_patches.name().to_string()),
             Action::Record => RowState::On(recording),
             Action::RecordVideo => RowState::On(video_recording),
             Action::Library if jobs > 0 => RowState::Value(format!("{jobs} running")),

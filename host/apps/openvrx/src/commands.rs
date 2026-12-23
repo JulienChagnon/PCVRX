@@ -216,7 +216,7 @@ mod tests {
         );
 
         let mut c = a.clone();
-        c.video.preset = VideoPreset::Quality;
+        c.video.preset = VideoPreset::Raw;
         assert!(matches!(diff(&a, &c, 1, 1)[..], [AppCommand::SetVideo(_)]));
     }
 

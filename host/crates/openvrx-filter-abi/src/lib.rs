@@ -92,6 +92,13 @@
 //!   measured it (median over its rows), NaN when unknown.
 //! - `aux`: the side planes the plugin named in its info JSON, in that
 //!   order ([`AUX_PLANES`] lists what the host has).
+//! - `out_conf`: only there when `flags` has [`OPENVRX_FIELD_HAS_CONFIDENCE`]
+//!   (a host built before it has a shorter struct, so test the flag before
+//!   reading the pointer). Laid out like `y`; the plugin may write how sure
+//!   it is of each output sample, 0 (a guess) to 1 (sure). The host fills it
+//!   with 1 first, so a plugin that has no such measure leaves it alone.
+//!   Where it is low the host shows the input in the look the user picked
+//!   for broken patches instead of the plugin's guess.
 //!
 //! # Info JSON
 //!
@@ -128,6 +135,8 @@ pub const OPENVRX_FILTER_ABI: u32 = 1;
 pub const OPENVRX_FIELD_DISCONTINUITY: u32 = 1;
 /// Field flag: line-doubled steady-OSD geometry.
 pub const OPENVRX_FIELD_STEADY_OSD: u32 = 2;
+/// Field flag: the struct has `out_conf` and it points to a plane.
+pub const OPENVRX_FIELD_HAS_CONFIDENCE: u32 = 4;
 
 /// `process` wrote the out planes.
 pub const OPENVRX_PROCESS_WRITTEN: i32 = 0;
@@ -193,6 +202,10 @@ pub struct Field {
     pub n_aux: u32,
     /// Optional named side planes, may be 0/NULL.
     pub aux: *const Plane,
+    /// How sure the plugin is of each output sample, laid out like `y`: 0 a
+    /// guess, 1 sure (what the host fills in first). Only there when `flags`
+    /// has [`OPENVRX_FIELD_HAS_CONFIDENCE`].
+    pub out_conf: *mut f32,
 }
 
 /// `create`: NULL on error, message in `err`.
@@ -347,6 +360,19 @@ impl Field {
                 slice_mut(self.out_v, self.cwidth, self.cheight, self.cstride),
             ]
         }
+    }
+
+    /// The confidence plane, empty when the host has none.
+    ///
+    /// # Safety
+    /// Only inside `process`, once (as `output`).
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn confidence(&self) -> &mut [f32] {
+        if self.flags & OPENVRX_FIELD_HAS_CONFIDENCE == 0 {
+            return &mut [];
+        }
+        // SAFETY: the flag says the pointer is there; as documented.
+        unsafe { slice_mut(self.out_conf, self.width, self.height, self.stride) }
     }
 
     /// The side planes.

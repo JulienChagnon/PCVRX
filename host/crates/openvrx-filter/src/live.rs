@@ -38,6 +38,8 @@ pub struct LiveFilter {
     deadline: Duration,
     /// The picture shown when the plugin's output came in time.
     out: Frame,
+    /// The plugin's confidence for `out`.
+    conf: Vec<f32>,
     fields: u64,
     shown: u64,
     late: u64,
@@ -141,6 +143,7 @@ impl LiveFilter {
             feed: Feed::new(),
             deadline: deadline(deadline_ms),
             out: Frame::new(1, 1),
+            conf: Vec::new(),
             fields: 0,
             shown: 0,
             late: 0,
@@ -180,6 +183,12 @@ impl LiveFilter {
     /// line-doubled): returns the plugin's picture when it came within the
     /// deadline, None to show `frame` itself.
     pub fn field(&mut self, frame: &Frame, steady: bool) -> Option<&Frame> {
+        self.field_conf(frame, steady).map(|(out, _)| &*out)
+    }
+
+    /// `field` with the plugin's confidence (0..1 per sample, see the ABI's
+    /// `out_conf`), and the picture open for the caller to finish.
+    pub fn field_conf(&mut self, frame: &Frame, steady: bool) -> Option<(&mut Frame, &[f32])> {
         let info = self.instance.info()?;
         let meta = self.feed.next(frame, steady);
         let mut job = self.instance.buffer();
@@ -189,9 +198,10 @@ impl LiveFilter {
             Submit::Started => match self.instance.wait(meta.index, Instant::now() + self.deadline) {
                 Some((mut job, Outcome::Written)) => {
                     job.take_output(frame, &mut self.out);
+                    std::mem::swap(&mut job.conf, &mut self.conf);
                     self.instance.recycle(job);
                     self.shown += 1;
-                    Some(&self.out)
+                    Some((&mut self.out, &self.conf))
                 }
                 Some((job, outcome)) => {
                     if outcome == Outcome::NotWritten {

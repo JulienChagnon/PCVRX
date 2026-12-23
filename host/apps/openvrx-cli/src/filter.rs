@@ -10,6 +10,8 @@
 use crate::{opt, opt_num};
 use openvrx_core::Frame;
 use openvrx_filter::{Feed, FieldBuffers, Library, Plugin, PluginInfo, Timing, DEFAULT_DEADLINE_MS};
+use openvrx_video::unsure::show_unsure;
+use openvrx_video::DensePatches;
 use std::path::Path;
 use std::time::Instant;
 
@@ -26,6 +28,8 @@ pub struct CliFilter {
     not_written: u64,
     over: u64,
     steady: Option<bool>,
+    /// What the patches the plugin is not sure about look like.
+    look: DensePatches,
 }
 
 impl CliFilter {
@@ -37,8 +41,14 @@ impl CliFilter {
         };
         let config = opt(args, "--plugin-config").unwrap_or("");
         let deadline_ms: f32 = opt_num(args, "--plugin-deadline-ms", DEFAULT_DEADLINE_MS)?;
+        let look = match opt(args, "--broken-patches").unwrap_or("dark") {
+            "dark" => DensePatches::Dark,
+            "speckle" => DensePatches::Speckle,
+            "grey" => DensePatches::Grey,
+            o => return Err(format!("--broken-patches {o}: dark, speckle or grey")),
+        };
         let t0 = Instant::now();
-        let lib = Library::open(Path::new(path))?;
+        let lib =Library::open(Path::new(path))?;
         let plugin = Plugin::create(&lib, config)?;
         let create_s = t0.elapsed().as_secs_f64();
         eprintln!("filter plugin ready in {create_s:.2} s: {}", plugin.info().json);
@@ -55,6 +65,7 @@ impl CliFilter {
             not_written: 0,
             over: 0,
             steady: None,
+            look,
         }))
     }
 
@@ -79,6 +90,7 @@ impl CliFilter {
         match r {
             Ok(true) => {
                 self.buf.take_output(frame, &mut self.out);
+                show_unsure(&mut self.out, frame, &self.buf.conf, self.look);
                 self.written += 1;
                 Ok(&self.out)
             }

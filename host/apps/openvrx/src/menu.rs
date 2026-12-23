@@ -24,7 +24,7 @@ const ROW_H: f32 = 30.0;
 /// the channel keys, which have their own pickers) stay key-only.
 const GROUPS: &[(&str, &[Action])] = &[
     ("View", &[Action::Fullscreen, Action::Layout, Action::Hd3, Action::Aspect, Action::Scaling, Action::Osd]),
-    ("Picture", &[Action::SteadyOsd, Action::Damage, Action::Compare]),
+    ("Picture", &[Action::SteadyOsd, Action::DensePatches, Action::Damage, Action::Compare]),
     ("Recording", &[Action::Record, Action::RecordVideo, Action::Library]),
     ("Receiver", &[Action::Calibrate, Action::ResetStats]),
     ("Presentation", &[Action::PresentMode, Action::PresentTrigger]),
@@ -44,6 +44,7 @@ fn label(a: Action) -> &'static str {
         Action::Preset => "Next picture mode",
         Action::PresetPrev => "Previous picture mode",
         Action::SteadyOsd => "Steady OSD",
+        Action::DensePatches => "Broken patches",
         Action::Hd3 => "HD3 goggle mode",
         Action::Layout => "Views",
         Action::PresentMode => "Present mode",

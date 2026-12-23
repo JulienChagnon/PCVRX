@@ -4,6 +4,8 @@
 //!
 //! ```text
 //! {"mode": "identity" | "blur" | "pass" | "probe",   default identity
+//!  "unsure_below": 0,        confidence 0 in the picture rows from this
+//!                            fraction of the height down (absent: not written)
 //!  "sleep_ms": 0,            sleep this long in every process call
 //!  "fail_after": N,          process returns -3 after N good fields
 //!  "fail_create": "message", create fails with this message
@@ -38,6 +40,7 @@ enum Mode {
 
 struct Fixture {
     mode: Mode,
+    unsure_below: Option<f64>,
     sleep: Duration,
     fail_after: Option<u64>,
     good: u64,
@@ -79,7 +82,8 @@ fn parse(config: &str) -> Result<Fixture, String> {
     }
     Ok(Fixture {
         mode,
-        sleep: Duration::from_secs_f64(v.get("sleep_ms").and_then(|s| s.as_f64()).unwrap_or(0.0).max(0.0) / 1e3),
+        unsure_below: v.get("unsure_below").and_then(|n| n.as_f64()),
+        sleep:Duration::from_secs_f64(v.get("sleep_ms").and_then(|s| s.as_f64()).unwrap_or(0.0).max(0.0) / 1e3),
         fail_after: v.get("fail_after").and_then(|n| n.as_u64()),
         good: 0,
         aux,
@@ -155,6 +159,14 @@ unsafe extern "C" fn process(h: *mut c_void, f: *const abi::Field) -> i32 {
             box3(src, w as usize, h as usize, s as usize, dst);
         } else {
             dst.copy_from_slice(src);
+        }
+    }
+    if let Some(from) = fx.unsure_below {
+        // SAFETY: inside process, taken once.
+        let conf = unsafe { f.confidence() };
+        let first = (from.clamp(0.0, 1.0) * f.height as f64) as usize * f.stride as usize;
+        if let Some(c) = conf.get_mut(first..) {
+            c.fill(0.0);
         }
     }
     if fx.mode == Mode::Probe {

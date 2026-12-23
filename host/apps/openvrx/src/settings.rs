@@ -384,22 +384,19 @@ impl DisplaySettings {
 // Video pipeline
 // ---------------------------------------------------------------------
 
-/// Named pipeline presets (`openvrx_video::VideoConfig` presets).
+/// Picture modes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoPreset {
-    /// Nothing but demodulation, sync, blend and bob: the honest picture.
+    /// Nothing but demodulation, sync, blend and bob: the honest picture,
+    /// and the fastest.
     Raw,
-    /// 2D comb, repair, edge-directed deinterlace, no temporal filter.
+    /// The raw pipeline, then the fitted linear filter on the display's GPU
+    /// (`live_filter.rs`): causal, no added latency. Settings saved with one
+    /// of the older modes load as this one.
     #[default]
-    LowLatency,
-    /// Low latency plus a light motion-gated recursive denoise.
-    Balanced,
-    /// 3D comb / transform, motion-compensated denoise (past only).
-    Quality,
-    /// Raw pipeline, then the learned linear filter on the GPU
-    /// (`live_filter.rs`): causal, no added latency.
-    Learned,
+    #[serde(alias = "low_latency", alias = "balanced", alias = "quality", alias = "learned")]
+    Linear,
     /// A filter plugin library (`plugin_path`, the openvrx-filter ABI) on
     /// every field, after the pipeline its info names (default raw).
     /// Without a working plugin the view falls back to that pipeline.
@@ -407,39 +404,27 @@ pub enum VideoPreset {
 }
 
 impl VideoPreset {
-    pub const ALL: [VideoPreset; 6] = [
-        VideoPreset::Raw,
-        VideoPreset::LowLatency,
-        VideoPreset::Balanced,
-        VideoPreset::Quality,
-        VideoPreset::Learned,
-        VideoPreset::Plugin,
-    ];
-    /// Name shown and saved.
+    pub const ALL: [VideoPreset; 3] = [VideoPreset::Raw, VideoPreset::Linear, VideoPreset::Plugin];
+
+    /// Name saved.
     pub fn name(self) -> &'static str {
         match self {
             VideoPreset::Raw => "raw",
-            VideoPreset::LowLatency => "low_latency",
-            VideoPreset::Balanced => "balanced",
-            VideoPreset::Quality => "quality",
-            VideoPreset::Learned => "learned",
+            VideoPreset::Linear => "linear",
             VideoPreset::Plugin => "plugin",
         }
     }
 
-    /// Name of the `openvrx_video::VideoConfig::preset` it runs: the
-    /// learned filter was fitted on the raw pipeline's pictures; a plugin
-    /// runs raw until its info names another one.
+    /// Name of the `openvrx_video::VideoConfig::preset` it runs: the linear
+    /// filter was fitted on the raw pipeline's pictures; a plugin runs raw
+    /// until its info names another one.
     pub fn pipeline_name(self) -> &'static str {
-        match self {
-            VideoPreset::Learned | VideoPreset::Plugin => "raw",
-            p => p.name(),
-        }
+        "raw"
     }
 
-    /// The live learned filter runs on the GPU after the pipeline.
+    /// The linear filter runs on the GPU after the pipeline.
     pub fn gpu_filter(self) -> bool {
-        self == VideoPreset::Learned
+        self == VideoPreset::Linear
     }
 
     /// Every field goes through the filter plugin.
@@ -465,23 +450,17 @@ impl VideoPreset {
     pub fn title(self) -> &'static str {
         match self {
             VideoPreset::Raw => "Raw",
-            VideoPreset::LowLatency => "Low latency",
-            VideoPreset::Balanced => "Balanced",
-            VideoPreset::Quality => "Quality",
-            VideoPreset::Learned => "Learned",
-            VideoPreset::Plugin => "Plugin",
+            VideoPreset::Linear => "Linear",
+            VideoPreset::Plugin => "GPU model",
         }
     }
 
     /// One line on what the preset does to the picture.
     pub fn description(self) -> &'static str {
         match self {
-            VideoPreset::Raw => "The demodulated picture, nothing added: what the signal really looks like.",
-            VideoPreset::LowLatency => "2D comb, line repair and edge-directed deinterlace. No temporal filter, no added delay.",
-            VideoPreset::Balanced => "Low latency plus a light denoise that only acts where the picture is still.",
-            VideoPreset::Quality => "3D comb and motion-compensated denoise from past fields: the cleanest built-in pipeline.",
-            VideoPreset::Learned => "Raw plus a fitted linear filter on the GPU. Light, any GPU, no added delay.",
-            VideoPreset::Plugin => "Raw plus the filter plugin you load (video.plugin_path). Its cost depends on the plugin.",
+            VideoPreset::Raw => "The demodulated picture, nothing added: what the signal really looks like. The fastest.",
+            VideoPreset::Linear => "Cleanest built-in picture: a fitted linear filter. Light, any GPU, no added delay.",
+            VideoPreset::Plugin => "The model you load as a filter plugin (video.plugin_path). Its cost depends on the plugin.",
         }
     }
 }
@@ -551,6 +530,9 @@ pub struct VideoSettings {
     /// The flight controller OSD stops jumping a row per field; the camera
     /// picture loses its half-line placement.
     pub steady_osd: bool,
+    /// How repair shows the patches of a deep fade that are too broken to
+    /// repair (K).
+    pub dense_patches: openvrx_video::DensePatches,
     /// Filter plugin library of the `plugin` preset (openvrx-filter ABI).
     pub plugin_path: Option<PathBuf>,
     /// Text passed to the plugin's `create`: a JSON string as it is, any
@@ -563,10 +545,11 @@ pub struct VideoSettings {
 impl Default for VideoSettings {
     fn default() -> Self {
         VideoSettings {
-            preset: VideoPreset::LowLatency,
+            preset: VideoPreset::default(),
             standard: StandardChoice::Auto,
             diversity: DiversityMode::Blend,
             steady_osd: true,
+            dense_patches: openvrx_video::DensePatches::default(),
             plugin_path: None,
             plugin_config: serde_json::Value::Null,
             plugin_deadline_ms: openvrx_filter::DEFAULT_DEADLINE_MS,
@@ -1344,19 +1327,20 @@ mod tests {
     #[test]
     fn raw_is_a_picture_mode() {
         let mut v = VideoSettings {
-            preset: VideoPreset::Quality,
+            preset: VideoPreset::Linear,
             ..VideoSettings::default()
         };
         assert!(v.cleanup_active());
         v.preset = VideoPreset::Raw;
         assert!(!v.cleanup_active());
-        // Raw sits between plugin and low latency on the arrow keys.
+        // Raw sits between plugin and linear on the arrow keys.
         assert_eq!(VideoPreset::Raw.prev(), VideoPreset::Plugin);
-        assert_eq!(VideoPreset::Raw.next(), VideoPreset::LowLatency);
-        // Files saved with the old master switch still load; the mode they
-        // name is the one shown.
-        let old = AppSettings::from_json(r#"{"video": {"preset": "quality", "cleanup": false}}"#).unwrap();
-        assert_eq!(old.video.preset, VideoPreset::Quality);
+        assert_eq!(VideoPreset::Raw.next(), VideoPreset::Linear);
+        // Files saved with the old master switch or an older mode still load.
+        for old in ["low_latency", "balanced", "quality", "learned", "linear"] {
+            let s = AppSettings::from_json(&format!(r#"{{"video": {{"preset": "{old}", "cleanup": false}}}}"#)).unwrap();
+            assert_eq!(s.video.preset, VideoPreset::Linear, "{old}");
+        }
         for p in VideoPreset::ALL {
             let cfg = openvrx_video::VideoConfig::preset(p.pipeline_name(), VideoStandard::Ntsc);
             assert!(cfg.is_some(), "{}", p.name());
@@ -1388,7 +1372,7 @@ mod tests {
         assert_eq!(back.video.plugin_deadline_ms, PLUGIN_DEADLINE_MS.1);
         let old = AppSettings::from_json(r#"{"video": {"preset": "plugin"}}"#).unwrap();
         assert_eq!(old.video.plugin_deadline_ms, openvrx_filter::DEFAULT_DEADLINE_MS);
-        assert_eq!(VideoPreset::Learned.next(), VideoPreset::Plugin);
+        assert_eq!(VideoPreset::Linear.next(), VideoPreset::Plugin);
         assert_eq!(VideoPreset::Plugin.next(), VideoPreset::Raw);
     }
 

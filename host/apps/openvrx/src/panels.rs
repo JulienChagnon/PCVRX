@@ -253,6 +253,9 @@ fn video(ui: &mut Ui, app: &mut OpenvrxApp) {
         key(ui, "Diversity");
         combo(ui, "diversity", &mut v.diversity, &DiversityMode::ALL, |d| d.name().to_string());
         ui.end_row();
+        key(ui, "Broken patches");
+        combo(ui, "dense", &mut v.dense_patches, &openvrx_video::DensePatches::ALL, |d| d.name().to_string());
+        ui.end_row();
     });
     ui.label(RichText::new(picked.description()).size(theme::SIZE_SMALL).color(theme::DIM));
     if picked != preset {

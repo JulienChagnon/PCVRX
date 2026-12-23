@@ -137,6 +137,7 @@ pub fn video_config_with(v: &VideoSettings, standard: VideoStandard, plugin: Opt
     if plugin.map_or(v.steady_osd, |i| i.geometry.steady(v.steady_osd)) {
         cfg.deinterlace = DeinterlaceMethod::LineDouble;
     }
+    cfg.repair.dense = v.dense_patches;
     cfg.streaming = true;
     // The display reads current_frame(); finished-frame copies are not needed.
     cfg.emit_frames = false;
@@ -828,7 +829,13 @@ fn video_loop(
                         vp.filter.mark_break();
                     }
                     let steady = p.config().deinterlace == DeinterlaceMethod::LineDouble;
-                    let shown = vp.filter.field(f, steady).unwrap_or(f);
+                    let shown = match vp.filter.field_conf(f, steady) {
+                        Some((out, conf)) => {
+                            openvrx_video::unsure::show_unsure(out, f, conf, current.dense_patches);
+                            &*out
+                        }
+                        None => f,
+                    };
                     producer.publish(
                         shown,
                         RowUpdate {
@@ -2342,7 +2349,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(16);
         let (bytes, polls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let t = std::thread::spawn(move || recorder_loop(writer, rx, bytes, polls));
-        let v = VideoSettings { preset: VideoPreset::Quality, ..VideoSettings::default() };
+        let v = VideoSettings { preset: VideoPreset::Linear, ..VideoSettings::default() };
         tx.send(RecMsg::Event(app_event(None, "video_settings", video_json(&v)))).unwrap();
         tx.send(RecMsg::Event(app_event(Some(0), "rx_stats", serde_json::json!({"gain": 64})))).unwrap();
         tx.send(RecMsg::Context("summary".into(), serde_json::json!({"duration_s": 1.5}))).unwrap();
@@ -2355,8 +2362,8 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("t.events.jsonl")).unwrap();
         let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["kind"], "video_settings");
-        assert_eq!(lines[0]["picture_mode"], "quality");
-        assert_eq!(lines[0]["video"]["preset"], "quality");
+        assert_eq!(lines[0]["picture_mode"], "linear");
+        assert_eq!(lines[0]["video"]["preset"], "linear");
         assert_eq!(lines[0]["file_bytes"], serde_json::json!([0]));
         assert_eq!(lines[1]["kind"], "rx_stats");
         assert_eq!(lines[1]["rx"], 0);
@@ -2368,7 +2375,7 @@ mod tests {
     #[test]
     fn video_mapping() {
         let mut v = VideoSettings {
-            preset: VideoPreset::Quality,
+            preset: VideoPreset::Raw,
             standard: StandardChoice::Auto,
             diversity: DiversityMode::Select,
             steady_osd: false,
@@ -2378,17 +2385,24 @@ mod tests {
         assert_eq!(q.combiner.mode, CombineMode::Select);
         assert!(q.streaming);
         assert_eq!(q, {
-            let mut e = VideoConfig::quality(VideoStandard::Ntsc);
+            let mut e = VideoConfig::raw(VideoStandard::Ntsc);
             e.combiner.mode = CombineMode::Select;
             e.streaming = true;
             e.emit_frames = false;
             e
         });
-        v.preset = VideoPreset::Raw;
+        // The linear filter gets the picture it was fitted on: no repair,
+        // nothing smoothed before it.
+        v.preset = VideoPreset::Linear;
         let raw = video_config(&v, VideoStandard::Ntsc);
         assert!(!raw.repair_enabled);
+        assert!(!raw.denoise.is_active());
         v.steady_osd = true;
         assert_eq!(video_config(&v, VideoStandard::Ntsc).deinterlace, DeinterlaceMethod::LineDouble);
+        for dense in openvrx_video::DensePatches::ALL {
+            v.dense_patches = dense;
+            assert_eq!(video_config(&v, VideoStandard::Ntsc).repair.dense, dense);
+        }
     }
 
     #[test]
@@ -2475,7 +2489,7 @@ mod tests {
         let c = video_config_with(&v, VideoStandard::Ntsc, Some(&info("raw", "any")));
         assert_eq!(c.deinterlace, DeinterlaceMethod::LineDouble);
         // Another preset ignores a plugin's info.
-        v.preset = VideoPreset::Quality;
+        v.preset = VideoPreset::Raw;
         assert_eq!(
             video_config_with(&v, VideoStandard::Pal, Some(&info("raw", "fields"))),
             video_config(&v, VideoStandard::Pal)
@@ -2521,14 +2535,11 @@ mod tests {
     }
 
     #[test]
-    fn a_view_that_falls_behind_sheds_its_heavy_stages() {
+    fn the_built_in_modes_have_nothing_heavy_to_shed() {
         // Lines arrive far faster than real time: the queue backs up at once.
-        let q = flood_view(VideoPreset::Quality, 40);
-        assert!(q.sheds.load(Ordering::Relaxed) >= 1, "quality never shed");
-        assert!(q.shed_level.load(Ordering::Relaxed) >= 1, "still light right after the flood");
-        // Low latency has nothing heavy to shed.
-        let l = flood_view(VideoPreset::LowLatency, 40);
-        assert_eq!(l.sheds.load(Ordering::Relaxed), 0);
+        for p in [VideoPreset::Raw, VideoPreset::Linear] {
+            assert_eq!(flood_view(p, 40).sheds.load(Ordering::Relaxed), 0, "{}", p.name());
+        }
     }
 
     fn run_plugin_view(config: serde_json::Value, deadline_ms: f32, fields: u64) -> (Vec<[f32; 8]>, FilterReport) {
@@ -2597,7 +2608,8 @@ mod tests {
         let (probes, report) = run_plugin_view(serde_json::json!({"mode": "probe"}), 40.0, 14);
         assert_eq!(report.phase, openvrx_filter::ReportPhase::Ready, "{report:?}");
         assert!(probes.len() >= 5, "{} filtered fields seen: {report:?}", probes.len());
-        let steady = openvrx_filter::abi::OPENVRX_FIELD_STEADY_OSD as f32;
+        // Every field comes with a confidence plane.
+        let steady = (openvrx_filter::abi::OPENVRX_FIELD_STEADY_OSD | openvrx_filter::abi::OPENVRX_FIELD_HAS_CONFIDENCE) as f32;
         let disc = openvrx_filter::abi::OPENVRX_FIELD_DISCONTINUITY as f32;
         // Consecutive indices; line-doubled (steady OSD is the default);
         // the first field starts the history; parities alternate.
@@ -2610,6 +2622,19 @@ mod tests {
         assert_eq!(report.late, 0);
         assert!(report.shown >= probes.len() as u64);
         assert!(report.osd_line().contains("ms p50/p99"), "{}", report.osd_line());
+    }
+
+    #[test]
+    fn where_the_plugin_is_unsure_its_picture_is_not_shown() {
+        // The probe's values are in the top row: sure there, they show.
+        let sure = serde_json::json!({"mode": "probe", "unsure_below": 0.5});
+        let (probes, report) = run_plugin_view(sure, 40.0, 10);
+        assert!(!probes.is_empty(), "{report:?}");
+        // Unsure everywhere: the field's own picture instead, in every field.
+        let unsure = serde_json::json!({"mode": "probe", "unsure_below": 0.0});
+        let (probes, report) = run_plugin_view(unsure, 40.0, 10);
+        assert!(report.shown > 0, "{report:?}");
+        assert!(probes.is_empty(), "{probes:?}");
     }
 
     #[test]

@@ -103,6 +103,14 @@
  *                  "row_clicks"      FM clicks, and its line flag bits as a
  *                  "row_flags"       number. Unknown values are NaN or
  *                                    infinite, as the receiver reports them.
+ *   out_conf     only there when flags has OPENVRX_FIELD_HAS_CONFIDENCE (a
+ *                host built before it has a shorter struct, so test the flag
+ *                before reading the pointer). Laid out like y; the plugin may
+ *                write how sure it is of each output sample, 0 (a guess) to
+ *                1 (sure). The host fills it with 1 first, so a plugin that
+ *                has no such measure leaves it alone. Where it is low the
+ *                host shows the input in the look the user picked for broken
+ *                patches instead of the plugin's guess.
  *
  * INFO JSON (keys the host reads, all optional; others are ignored)
  *   "name"      shown on the OSD (default: the library file name).
@@ -146,6 +154,7 @@ extern "C" {
 /* Field flags. */
 #define OPENVRX_FIELD_DISCONTINUITY 1u /* history before this field is unrelated (retune, relock, standard change, first field) */
 #define OPENVRX_FIELD_STEADY_OSD 2u    /* line-doubled steady-OSD geometry */
+#define OPENVRX_FIELD_HAS_CONFIDENCE 4u /* the struct has out_conf and it points to a plane */
 
 /* Return values of process (negative: error). */
 #define OPENVRX_PROCESS_WRITTEN 0
@@ -170,6 +179,7 @@ typedef struct {
     float cn_db;                       /* NaN when unknown */
     uint32_t n_aux;
     const openvrx_plane_t *aux;        /* optional named side planes, may be 0/NULL */
+    float *out_conf;                   /* 0 a guess .. 1 sure, like y; only with OPENVRX_FIELD_HAS_CONFIDENCE */
 } openvrx_field_t;
 
 /* The table openvrx_filter_entry returns. */

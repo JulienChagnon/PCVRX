@@ -37,6 +37,7 @@ fn rust_layout() -> Vec<(&'static str, usize)> {
         ("field_cn_db", offset_of!(Field, cn_db)),
         ("field_n_aux", offset_of!(Field, n_aux)),
         ("field_aux", offset_of!(Field, aux)),
+        ("field_out_conf", offset_of!(Field, out_conf)),
         ("sizeof_filter", size_of::<FilterV1>()),
         ("filter_abi", offset_of!(FilterV1, abi)),
         ("filter_size", offset_of!(FilterV1, size)),
@@ -47,6 +48,7 @@ fn rust_layout() -> Vec<(&'static str, usize)> {
         ("abi", openvrx_filter_abi::OPENVRX_FILTER_ABI as usize),
         ("flag_discontinuity", openvrx_filter_abi::OPENVRX_FIELD_DISCONTINUITY as usize),
         ("flag_steady", openvrx_filter_abi::OPENVRX_FIELD_STEADY_OSD as usize),
+        ("flag_confidence", openvrx_filter_abi::OPENVRX_FIELD_HAS_CONFIDENCE as usize),
         ("written", openvrx_filter_abi::OPENVRX_PROCESS_WRITTEN as usize),
         ("not_written", openvrx_filter_abi::OPENVRX_PROCESS_NOT_WRITTEN as usize),
     ]
@@ -84,6 +86,7 @@ int main(void) {
     O("field_cn_db", openvrx_field_t, cn_db);
     O("field_n_aux", openvrx_field_t, n_aux);
     O("field_aux", openvrx_field_t, aux);
+    O("field_out_conf", openvrx_field_t, out_conf);
     S("sizeof_filter", openvrx_filter_v1);
     O("filter_abi", openvrx_filter_v1, abi);
     O("filter_size", openvrx_filter_v1, size);
@@ -94,6 +97,7 @@ int main(void) {
     V("abi", OPENVRX_FILTER_ABI);
     V("flag_discontinuity", OPENVRX_FIELD_DISCONTINUITY);
     V("flag_steady", OPENVRX_FIELD_STEADY_OSD);
+    V("flag_confidence", OPENVRX_FIELD_HAS_CONFIDENCE);
     V("written", OPENVRX_PROCESS_WRITTEN);
     V("not_written", OPENVRX_PROCESS_NOT_WRITTEN);
     return 0;
@@ -149,7 +153,9 @@ fn layout_on_64_bit_targets() {
     // The numbers the header comments and plugin authors can rely on.
     if size_of::<usize>() == 8 {
         assert_eq!(size_of::<Plane>(), 32);
-        assert_eq!(size_of::<Field>(), 104);
+        // 104 before out_conf was added at the end: nothing else may move.
+        assert_eq!(size_of::<Field>(), 112);
+        assert_eq!(offset_of!(Field, out_conf), 104);
         assert_eq!(size_of::<FilterV1>(), 40);
         assert_eq!(offset_of!(Field, field_index), 72);
         assert_eq!(offset_of!(Field, aux), 96);

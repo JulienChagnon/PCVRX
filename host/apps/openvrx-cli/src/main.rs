@@ -15,7 +15,7 @@
 //!                                             fields (FRAMES 0: none) and prints lost lines once a second
 //!                                             and the combiner/assembler/repair counters (DSP-5)
 //! openvrx-cli decode  ... --filter-plugin LIB [--plugin-config TEXT] [--plugin-deadline-ms MS]
-//!                     [--plugin-json PATH]
+//!                     [--plugin-json PATH] [--broken-patches dark|speckle|grey]
 //!                                             either decode with every field through a filter plugin
 //!                                             (openvrx-filter ABI, as the app's plugin preset) before it
 //!                                             is saved; the pipeline and geometry the plugin's info names
@@ -23,7 +23,8 @@
 //!                                             field (p50/p99/max/mean) and the fields over the live
 //!                                             deadline (default 6 ms) on stderr; --plugin-json writes
 //!                                             them as JSON. --live with FRAMES 0 times the whole
-//!                                             recording without saving pictures
+//!                                             recording without saving pictures. --broken-patches: the
+//!                                             look where the plugin is not sure (default dark)
 //! openvrx-cli phasecal --lanes P --clk D [--c5 PORT] [--seconds S]
 //!                                             sets the C5 sample clock edge to the cleanest of its
 //!                                             three positions, measured through the FX2 (S seconds
