@@ -74,6 +74,11 @@ pub enum PictureConfig {
     Image { path: String },
     /// Video or image sequence through ffmpeg (looped).
     Video { path: String },
+    /// Raw picture samples from a file or named pipe, one whole frame per
+    /// field: `width x height` (754 x 480 for NTSC) triples Y, U, V as
+    /// little-endian i16, 8192 = 1.0. No scaling; the last frame stays when
+    /// the stream ends.
+    Raw { path: String },
 }
 
 impl std::str::FromStr for PictureConfig {
@@ -84,6 +89,9 @@ impl std::str::FromStr for PictureConfig {
         }
         if let Some(p) = s.strip_prefix("video:") {
             return Ok(PictureConfig::Video { path: p.to_string() });
+        }
+        if let Some(p) = s.strip_prefix("raw:") {
+            return Ok(PictureConfig::Raw { path: p.to_string() });
         }
         if let Some(y) = s.strip_prefix("flat:") {
             let y: f32 = y.parse().map_err(|_| format!("bad flat level `{y}`"))?;
@@ -97,7 +105,7 @@ impl std::str::FromStr for PictureConfig {
             "scene" => Ok(PictureConfig::Scene),
             "black" => Ok(PictureConfig::Flat { y: 0.0, u: 0.0, v: 0.0 }),
             other => Err(format!(
-                "unknown picture `{other}` (bars|ramp|multiburst|zoneplate|scene|black|flat:Y|image:PATH|video:PATH)"
+                "unknown picture `{other}` (bars|ramp|multiburst|zoneplate|scene|black|flat:Y|image:PATH|video:PATH|raw:PATH)"
             )),
         }
     }
@@ -115,6 +123,9 @@ pub struct CvbsConfig {
     pub chroma_bw_hz: f64,
     /// Colour on (burst and chroma).
     pub colour: bool,
+    /// Burst as the source makes it: (peak in IRE, start after the sync
+    /// edge in us, length in cycles). None: the standard's own.
+    pub burst: Option<(f64, f64, f64)>,
     /// Camera noise, RMS in IRE on luma (chroma gets half), white
     /// Gaussian per picture sample and field.
     pub camera_noise_ire: f32,
@@ -130,6 +141,7 @@ impl Default for CvbsConfig {
             luma_bw_hz: None,
             chroma_bw_hz: 1.3e6,
             colour: true,
+            burst: None,
             camera_noise_ire: 0.0,
             start_line: None,
         }
@@ -151,6 +163,9 @@ pub struct VtxConfig {
     /// Slow sinusoidal carrier wander amplitude and period.
     pub wander_hz: f64,
     pub wander_period_s: f64,
+    /// Random carrier movement (supply ripple, PLL and low-frequency noise)
+    /// as bands (from Hz, to Hz, RMS deviation in Hz), up to 500 kHz.
+    pub carrier_noise: Vec<(f64, f64, f64)>,
     /// Video pre-emphasis (None: off).
     pub pre_emphasis: Option<PreEmphasis>,
     /// Modulator integral nonlinearity: bow of the voltage-to-frequency
@@ -173,6 +188,7 @@ impl Default for VtxConfig {
             drift_hz_per_s: 0.0,
             wander_hz: 0.0,
             wander_period_s: 20.0,
+            carrier_noise: Vec::new(),
             pre_emphasis: None,
             nonlinearity: 0.02,
             nonlinearity3: 0.0,
@@ -504,10 +520,38 @@ impl Default for UsbLoss {
     }
 }
 
-/// One receiver (C5 + FX2).
+/// A Wi-Fi adapter as the receiver instead of the C5 and FX2: 40 MS/s
+/// (divider 6), 8 bits each for I and Q (preset 8x8), tuned beside the
+/// channel. The recording gets the adapter's board name and events, so the
+/// tools read it like one antenna of a real one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdapterConfig {
+    /// The channel sits this far above the adapter's centre.
+    pub if_hz: f64,
+    /// Receive filter as (distance from the centre in MHz, gain in dB)
+    /// points, for signal and noise alike; empty: flat. Relative to the gain
+    /// at `if_hz`.
+    pub response: Vec<(f64, f64)>,
+}
+
+impl Default for AdapterConfig {
+    fn default() -> Self {
+        AdapterConfig {
+            if_hz: 10e6,
+            response: Vec::new(),
+        }
+    }
+}
+
+/// One receiver (C5 + FX2, or a Wi-Fi adapter).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RxConfig {
+    /// Some: a Wi-Fi adapter. `filter`, the DC table and the lane timing are
+    /// the C5's and not used then; `noise_floor_rms` is the noise in 20 MHz
+    /// around the channel.
+    pub adapter: Option<AdapterConfig>,
     pub preset: LanePreset,
     /// PARLIO divider of the 240 MHz PLL.
     pub divider: u32,
@@ -556,6 +600,7 @@ pub struct RxConfig {
 impl Default for RxConfig {
     fn default() -> Self {
         RxConfig {
+            adapter: None,
             preset: LanePreset::I7Q7,
             divider: 18,
             filter: ChannelFilter::Normal,
@@ -584,6 +629,28 @@ impl Default for RxConfig {
     }
 }
 
+impl RxConfig {
+    /// One antenna of a Wi-Fi adapter at 40 MS/s: 8x8 words, no DC offset,
+    /// no lane timing, a fixed gain.
+    pub fn wifi_adapter() -> RxConfig {
+        RxConfig {
+            adapter: Some(AdapterConfig::default()),
+            preset: LanePreset::I8Q8,
+            divider: 6,
+            agc: Agc::Fixed { gain: 64 },
+            dc_i_table: Vec::new(),
+            dc_q: 0.0,
+            sampling: SamplingConfig {
+                lottery: Lottery::Clean,
+                lane_skew_ticks: 0.0,
+                jitter_ticks: 0.0,
+            },
+            board: "wifi-adapter-a".into(),
+            ..RxConfig::default()
+        }
+    }
+}
+
 /// A command or marker at a time (receiver time of the target receiver).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -607,7 +674,7 @@ pub enum Action {
 
 impl SimConfig {
     /// Named presets: `clean`, `edge`, `flyout`, `diversity`, `multipath`,
-    /// `demo`, `glitch`.
+    /// `demo`, `glitch`, `adapter`.
     pub fn preset(name: &str) -> Result<SimConfig, SimError> {
         let mut c = SimConfig::default();
         match name {
@@ -681,17 +748,22 @@ impl SimConfig {
                     action: Action::Slip { count: 1 },
                 });
             }
+            "adapter" => {
+                for r in &mut c.receivers {
+                    *r = RxConfig::wifi_adapter();
+                }
+            }
             other => {
                 return Err(SimError::Config(format!(
-                    "unknown preset `{other}` (clean|edge|flyout|diversity|multipath|demo|glitch)"
+                    "unknown preset `{other}` (clean|edge|flyout|diversity|multipath|demo|glitch|adapter)"
                 )))
             }
         }
         Ok(c)
     }
 
-    pub const PRESETS: [&'static str; 7] =
-        ["clean", "edge", "flyout", "diversity", "multipath", "demo", "glitch"];
+    pub const PRESETS: [&'static str; 8] =
+        ["clean", "edge", "flyout", "diversity", "multipath", "demo", "glitch", "adapter"];
 
     /// Checks ranges.
     pub fn validate(&self) -> Result<(), SimError> {
@@ -704,6 +776,14 @@ impl SimConfig {
         }
         if !(self.vtx.deviation > 0.0 && self.vtx.deviation < 4.0) {
             return bad(format!("deviation {} out of range", self.vtx.deviation));
+        }
+        if !self.vtx.carrier_noise.iter().all(|b| b.0 >= 0.0 && b.1 >= b.0 && b.1 <= 500e3 && b.2 >= 0.0) {
+            return bad("carrier_noise bands need 0 <= from <= to <= 500 kHz and rms >= 0".into());
+        }
+        if let Some((ire, start, cycles)) = self.cvbs.burst {
+            if !((0.0..=60.0).contains(&ire) && (4.7..=6.5).contains(&start) && (4.0..=14.0).contains(&cycles)) {
+                return bad("burst needs 0..60 IRE, start 4.7..6.5 us, 4..14 cycles".into());
+            }
         }
         if self.vtx.blank_hz.abs() > 10e6 {
             return bad("blank_hz beyond +-10 MHz".into());
@@ -724,6 +804,17 @@ impl SimConfig {
         for (k, r) in self.receivers.iter().enumerate() {
             if !(3..=255).contains(&r.divider) {
                 return bad(format!("rx{k}: divider {} out of 3..255", r.divider));
+            }
+            if let Some(a) = &r.adapter {
+                if r.divider != 6 || r.preset != LanePreset::I8Q8 {
+                    return bad(format!("rx{k}: a Wi-Fi adapter is 8x8 at divider 6 (40 MS/s)"));
+                }
+                if a.if_hz.is_nan() || a.if_hz.abs() > 20e6 {
+                    return bad(format!("rx{k}: adapter if_hz beyond 20 MHz"));
+                }
+                if !a.response.windows(2).all(|w| w[0].0 < w[1].0) {
+                    return bad(format!("rx{k}: adapter response needs rising frequencies"));
+                }
             }
             if r.gain_min > r.gain_max {
                 return bad(format!("rx{k}: gain_min > gain_max"));

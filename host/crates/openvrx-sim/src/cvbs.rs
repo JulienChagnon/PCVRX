@@ -159,6 +159,8 @@ pub struct Encoder {
     luma_fir: Vec<f32>,
     chroma_fir: Vec<f32>,
     colour: bool,
+    /// Burst: peak in IRE, start in us, length in cycles.
+    burst: (f64, f64, f64),
     camera_noise_ire: f32,
     seed: u64,
     /// Edge durations (0-100 %) in microseconds.
@@ -192,6 +194,7 @@ impl Encoder {
             luma_fir: lowpass_fir(31, (luma_bw / grid).min(0.49), 6.0),
             chroma_fir: lowpass_fir(31, cfg.chroma_bw_hz / grid, 5.0),
             colour: cfg.colour,
+            burst: cfg.burst.unwrap_or((p.burst_ire as f64, p.burst_start_us, p.burst_cycles)),
             camera_noise_ire: cfg.camera_noise_ire,
             seed,
             sync_edge_us: match standard {
@@ -266,8 +269,8 @@ impl Encoder {
 
         // Burst.
         if self.colour && layout.burst {
-            let start = p.burst_start_us;
-            let len = p.burst_cycles / p.fsc_hz * 1e6;
+            let (burst_ire, start, cycles) = self.burst;
+            let len = cycles / p.fsc_hz * 1e6;
             let pal_sign = if abs_line & 1 == 0 { 1.0 } else { -1.0 };
             let i0 = ((start - self.burst_edge_us) / us_per).floor().max(0.0) as usize;
             let i1 = (((start + len + self.burst_edge_us) / us_per).ceil() as usize).min(spl);
@@ -286,7 +289,7 @@ impl Encoder {
                         std::f64::consts::FRAC_1_SQRT_2 * (-sn as f64 + pal_sign * cs as f64)
                     }
                 };
-                *o += (p.burst_ire as f64 * env * b) as f32;
+                *o += (burst_ire * env * b) as f32;
             }
         }
 
@@ -474,6 +477,19 @@ mod tests {
         for i in mid {
             assert!((a[i] + b[i]).abs() < 0.05, "{} {}", a[i], b[i]);
         }
+    }
+
+    #[test]
+    fn burst_of_the_source() {
+        let p = &NTSC;
+        let cfg = CvbsConfig { burst: Some((15.0, 5.3, 11.0)), ..Default::default() };
+        let mut a = vec![0.0; p.samples_per_line];
+        Encoder::new(VideoStandard::Ntsc, &cfg, 3).render_line(40, None, &mut a);
+        let br = p.burst_range();
+        let peak = a[br.start + 10..br.end - 10].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        assert!((peak - 15.0).abs() < 0.5, "{peak}");
+        // Two cycles (8 samples) longer: still full where the usual one ends.
+        assert!(a[br.end - 4..br.end + 1].iter().any(|v| v.abs() > 13.0));
     }
 
     #[test]
