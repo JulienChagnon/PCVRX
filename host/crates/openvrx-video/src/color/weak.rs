@@ -79,6 +79,13 @@ const DIP_VAR: f64 = 0.5;
 /// Share of a turn against the average that is taken back. With much more the
 /// average would hold itself up and drift off.
 const TAKEN_BACK: f32 = 0.75;
+/// Blocks of a line's brightness, and samples in one: whole periods of the
+/// subcarrier, so the colour is not in it.
+const BLOCKS: usize = 11;
+const BLOCK: usize = 64;
+/// Change of that brightness (IRE) from one field to the next up to which it
+/// is the same picture, and from which it is another one.
+const STILL_IRE: (f32, f32) = (5.0, 12.0);
 /// Swing of the lines' C/N (dB) from which that begins, and is in full use.
 const SWING_DB: (f32, f32) = (1.0, 2.5);
 
@@ -306,6 +313,10 @@ pub(crate) struct Weak {
     age: Vec<f32>,
     /// Lines with a reference to read their colour by.
     known: Vec<bool>,
+    /// Brightness (IRE) of blocks of each line, now and when the line last
+    /// came (NaN: not yet).
+    luma: Vec<[f32; BLOCKS]>,
+    luma_before: Vec<[f32; BLOCKS]>,
     seq: u64,
     /// Finished rows: what to show and how much of it (0 = composite colour).
     shown: Vec<Row>,
@@ -357,6 +368,8 @@ impl Weak {
             turned: Vec::new(),
             age: Vec::new(),
             known: Vec::new(),
+            luma: Vec::new(),
+            luma_before: Vec::new(),
             seq: 0,
             shown: Vec::new(),
             weight: Vec::new(),
@@ -383,6 +396,8 @@ impl Weak {
             self.weight = vec![0.0; lines];
             self.age = vec![0.0; lines];
             self.known = vec![false; lines];
+            self.luma = vec![[f32::NAN; BLOCKS]; lines];
+            self.luma_before = self.luma.clone();
         }
         // Fields that never came: the average is older than one field.
         let missed = seq.wrapping_sub(self.seq).min(64) as f32 - 1.0;
@@ -392,6 +407,11 @@ impl Weak {
             }
         }
         self.seq = seq;
+        for (b, l) in self.luma_before.iter_mut().zip(&mut self.luma) {
+            if l[0].is_finite() {
+                *b = std::mem::replace(l, [f32::NAN; BLOCKS]);
+            }
+        }
         // Lines that never come have nothing: not what the last field had.
         self.ratio.fill(0.0);
         self.weight.fill(0.0);
@@ -431,6 +451,10 @@ impl Weak {
             self.reference.step(tb, w.burst, if lost { 0.01 } else { cnr as f64 });
             if !lost {
                 self.ratio[j] = cnr;
+                let picture = field.line(n)[k.active.start..].chunks_exact(BLOCK);
+                for (o, b) in self.luma[j].iter_mut().zip(picture) {
+                    *o = b.iter().sum::<f32>() / BLOCK as f32;
+                }
             }
         }
         let trust = self.reference.trust() as f32;
@@ -508,6 +532,28 @@ impl Weak {
         }
     }
 
+    /// How much the picture around row `j` is still that of the field before
+    /// (0..1), by its brightness: echoes turn the colour, but leave that.
+    fn still(&self, j: usize) -> f32 {
+        let (mut diff, mut sum) = ([0.0f32; BLOCKS], 0.0f32);
+        for i in j.saturating_sub(REACH)..self.done.min(j + REACH + 1) {
+            if self.luma[i][0].is_finite() && self.luma_before[i][0].is_finite() {
+                let w = (-0.5 * ((i as f32 - j as f32) / 4.0).powi(2)).exp();
+                sum += w;
+                for (d, (a, b)) in diff.iter_mut().zip(self.luma[i].iter().zip(&self.luma_before[i])) {
+                    *d += w * (a - b);
+                }
+            }
+        }
+        if sum == 0.0 {
+            return 0.0;
+        }
+        // A dip may shift the black level a little.
+        let mean = (diff.iter().sum::<f32>() / BLOCKS as f32).clamp(-8.0 * sum, 8.0 * sum);
+        let rms = (diff.iter().map(|d| (d - mean).powi(2)).sum::<f32>() / BLOCKS as f32).sqrt() / sum;
+        1.0 - smoothstep(STILL_IRE.0, STILL_IRE.1, rms)
+    }
+
     /// Turns the row `x` towards the average.
     ///
     /// Echoes turn the picture's colour and the burst by different angles, so
@@ -567,6 +613,9 @@ impl Weak {
         let (gain, nv) = if sum > 0.0 { (1.0 / sum, power / (sum * sum)) } else { (0.0, 1e6) };
         let cut = smoothstep(0.25, 0.4, self.changed);
         if sum > 0.0 {
+            // After a cut or a fast turn of the camera the average is of
+            // another picture: it has to begin anew as a judge of hues.
+            self.age[j] *= self.still(j);
             self.align(j, &mut x);
             self.age[j] = if cut > 0.5 { 0.0 } else { (self.age[j] + 1.0).min(30.0) };
         }
@@ -955,7 +1004,8 @@ mod tests {
     /// Fields of one flat colour, the picture turned against the burst by
     /// `turn(field, line)` degrees, at the C/N `cn(field, line)`; the angle
     /// (degrees) remembered for line `at` after each field.
-    fn hues(count: u64, at: usize, swing: f64, cn: fn(u64, usize) -> f32, turn: fn(u64, usize) -> f64) -> Vec<f64> {
+    /// `cut`: the field from which the brightness is that of another picture.
+    fn hues(count: u64, at: usize, swing: f64, cut: u64, cn: fn(u64, usize) -> f32, turn: fn(u64, usize) -> f64) -> Vec<f64> {
         use openvrx_core::FieldParity;
         let std = VideoStandard::Ntsc;
         let p = std.params();
@@ -984,6 +1034,8 @@ mod tests {
                     f.quality[n].flags = LineFlags(0);
                 }
                 for n in 0..f.lines {
+                    let bend = if s < cut { 90.0 } else { 60.0 };
+                    f.line_mut(n).iter_mut().enumerate().for_each(|(i, x)| *x = 50.0 + 30.0 * (i as f32 / bend).sin());
                     w.reference.swing_db = swing;
                     w.step(&f, n, first, &k);
                     w.advance(false);
@@ -1001,8 +1053,8 @@ mod tests {
     fn hue_holds_through_a_dip() {
         let dip = |s: u64, n: usize| if s >= 60 && (100..180).contains(&n) { 5.0 } else { 24.0 };
         let turn = |s: u64, n: usize| if s >= 60 && (100..180).contains(&n) { 40.0 } else { 0.0 };
-        let with = hues(66, 120, 4.0, dip, turn);
-        let without = hues(66, 120, 0.0, dip, turn);
+        let with = hues(66, 120, 4.0, u64::MAX, dip, turn);
+        let without = hues(66, 120, 0.0, u64::MAX, dip, turn);
         println!("hue in the dip: {:.1?} degrees off, {:.1?} by the burst alone", &with[58..], &without[58..]);
         // After four fields, longer than most dips.
         assert!(without[63] > 15.0, "the dip no longer turns the hue, so this tests nothing");
@@ -1049,9 +1101,29 @@ mod tests {
     /// A hue that really is another one comes in within about half a second.
     #[test]
     fn a_new_hue_is_not_held_back_for_long() {
-        let h = hues(120, 120, 4.0, |_, _| 14.0, |s, _| if s >= 60 { 40.0 } else { 0.0 });
+        let h = hues(120, 120, 4.0, u64::MAX, |_, _| 14.0, |s, _| if s >= 60 { 40.0 } else { 0.0 });
         println!("after a change by 40 degrees: {:?}", (60..120).step_by(6).map(|s| h[s].round()).collect::<Vec<_>>());
         assert!(h[59].abs() < 3.0 && h[95] > 25.0 && h[119] > 34.0, "{:?}", &h[59..]);
+    }
+
+    /// Another picture, as in a fast flip: its colours come in as fast as
+    /// without the hold.
+    #[test]
+    fn another_picture_is_not_held_back() {
+        for (cn, turn) in [
+            ((|_, _| 5.0) as fn(u64, usize) -> f32, (|s, _| if s >= 60 { 90.0 } else { 0.0 }) as fn(u64, usize) -> f64),
+            (|_, _| 14.0, |s, _| if s >= 60 { 40.0 } else { 0.0 }),
+            (|_, _| 14.0, |s, _| if s >= 60 { 135.0 } else { 0.0 }),
+        ] {
+            let late = |swing: f64, cut: u64| {
+                let h = hues(100, 120, swing, cut, cn, turn);
+                (60..100).find(|&s| (h[s] - turn(s as u64, 0)).abs() < 15.0).unwrap_or(100) - 60
+            };
+            let (held, new, without) = (late(4.0, u64::MAX), late(4.0, 60), late(0.0, 60));
+            println!("fields until a hue turned by {} is right: {new} in another picture, {held} in the same one, {without} without the hold", turn(60, 0));
+            assert!(new <= without + 1, "{new} fields, {without} without the hold");
+            assert!(held > new, "the hold does nothing here, so this tests nothing");
+        }
     }
 
     fn flat(re: f32) -> Row {
