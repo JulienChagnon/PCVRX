@@ -275,7 +275,7 @@ struct Middle {
 /// Lowest and highest legal video frequency (sync tip, peak white) after an
 /// NCO at `shift`, while locked.
 fn level_range(snap: &TbcSnap, shift: f64) -> Option<(f64, f64)> {
-    let (tip, blank) = snap.levels.filter(|_| snap.lock == LockState::Locked)?;
+    let (tip, blank) = snap.levels.filter(|_| snap.levels_hold)?;
     let sync = -(snap.standard?.params().sync_ire as f64);
     let white = blank + (blank - tip) * 100.0 / sync;
     Some((tip.min(white) - shift, tip.max(white) - shift))
@@ -317,7 +317,7 @@ impl Middle {
         // Click repair.
         let chs_power = ask.p_raw * ask.cn_lin / (1.0 + ask.cn_lin) + (ask.p_raw / (1.0 + ask.cn_lin) * nfrac).max(1e-9);
         self.clicks.video_bounds = match (self.margin_ire, &ask.snap) {
-            (Some(m), Some(TbcSnap { levels: Some((tip, blank)), standard: Some(std), lock: LockState::Locked, .. })) if m >= 0.0 => {
+            (Some(m), Some(TbcSnap { levels: Some((tip, blank)), standard: Some(std), levels_hold: true, .. })) if m >= 0.0 => {
                 // The last locked levels are absolute Hz. The discriminator
                 // sees radians per sample relative to the current NCO.
                 let hz_per_ire = (tip - blank) / std.params().sync_ire as f64;
@@ -510,6 +510,8 @@ impl Mid {
 #[derive(Copy, Clone, Debug)]
 struct TbcSnap {
     levels: Option<(f64, f64)>,
+    /// Whether they still stand for the signal ([`Tbc::levels_hold`]).
+    levels_hold: bool,
     lock: LockState,
     standard: Option<VideoStandard>,
     report: sync::SyncReport,
@@ -566,6 +568,7 @@ impl Back {
     fn snap(&self) -> TbcSnap {
         TbcSnap {
             levels: self.tbc.levels_hz(),
+            levels_hold: self.tbc.levels_hold(),
             lock: self.tbc.lock_state(),
             standard: self.tbc.standard(),
             report: self.tbc.report,
@@ -1467,8 +1470,8 @@ impl RxDsp {
         let cfg = &self.cfg.afc;
         let lim = cfg.max_shift_frac as f64 * self.fs;
         let cur = self.nco.shift_hz();
-        let target = match (self.snap.levels, self.snap.lock) {
-            (Some((tip, blank)), LockState::Locked) => {
+        let target = match (self.snap.levels, self.snap.levels_hold) {
+            (Some((tip, blank)), true) => {
                 self.afc_lines += new_lines as u64;
                 if self.afc_lines < 64 {
                     return;

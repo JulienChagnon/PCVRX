@@ -410,6 +410,90 @@ fn a_deep_fade_does_not_move_black() {
     assert!(new < 0.35 * old, "black off by {new:.1} IRE, {old:.1} without the limit");
 }
 
+/// Black error (IRE, worst line of the first 20 picture lines) after fades
+/// over the vertical blanking, from a camera whose black falls by `swing`
+/// IRE in the course of each field and jumps back between them.
+fn black_after_hidden_blanking(swing: f64) -> f32 {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
+    let (len, mut fed, mut back) = (r.gen.line_samples(), 0.0, Vec::new());
+    for k in 0..24 * 525 {
+        // Lines from the first vertical blanking of the signal on.
+        let at = (k % 525) as f64 % 262.5;
+        let black = swing * if at < 20.0 { at / 20.0 - 0.5 } else { 0.5 - (at - 20.0) / 242.5 };
+        r.gen.set_modulation(1.0, -1.0e6 + black * 6.7e6 / 140.0);
+        let hidden = k > 8 * 525 && k % 1050 < 525 && !(24.0..255.0).contains(&at);
+        r.gen.set_cn(Some(if hidden { -12.0 } else { 20.0 }));
+        if k > 8 * 525 && k % 1050 < 525 && at as usize == 24 {
+            back.push(k as f64 * len);
+        }
+        let n = ((k + 1) as f64 * len - fed) as usize & !1;
+        fed += n as f64;
+        feed(&mut r, n, n);
+    }
+    let near = |l: &&LineRecord| back.iter().any(|b| l.src_position > b + 3.0 * len && l.src_position < b + 23.0 * len);
+    let after: Vec<f32> = r
+        .lines
+        .iter()
+        .filter(near)
+        .map(|l| (l.samples[108..118].iter().sum::<f32>() / 10.0).abs())
+        .collect();
+    assert!(after.len() > 200, "{} lines", after.len());
+    after.into_iter().fold(0.0, f32::max)
+}
+
+/// Black that moves the same way in every field is followed through a fade
+/// that hides the lines on which it moves: the top of the next field was too
+/// bright or too dark.
+#[test]
+fn black_keeps_moving_in_a_fade() {
+    let still = std::thread::spawn(|| black_after_hidden_blanking(0.0));
+    let (moving, still) = (black_after_hidden_blanking(24.0), still.join().unwrap());
+    println!("black off by up to {still:.1} IRE after a fade, {moving:.1} when it swings by 24 IRE");
+    assert!(moving < still + 5.0, "black off by {moving:.1} IRE, {still:.1} on a still level");
+}
+
+/// Largest error of a line's start (us, about the mean) from the first of
+/// six 30 ms fades down to `cn` on.
+fn lines_in_fades(cn: f64, timing_cn_db: f32, period_cn_db: f32) -> f64 {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, tx_ppm: 12.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.timing_cn_db = timing_cn_db;
+    cfg.sync.period_cn_db = period_cn_db;
+    let mut r = run(spec.clone(), cfg, secs(&spec, 0.2), 4096);
+    let from = r.lines.len();
+    for _ in 0..6 {
+        r.gen.set_cn(Some(cn));
+        feed(&mut r, secs(&spec, 0.03), 4096);
+        r.gen.set_cn(Some(20.0));
+        feed(&mut r, secs(&spec, 0.02), 4096);
+    }
+    let us = 1e6 / r.gen.sample_rate();
+    let errs: Vec<f64> = r.lines[from..].iter().map(|l| (l.src_position - nearest(&r, l).h0) * us).collect();
+    let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+    errs.iter().fold(0.0, |a, e| a.max((e - mean).abs()))
+}
+
+/// Noise in a deep fade must not pass for sync pulses: bands of lines ran
+/// sideways and jumped back when the signal returned.
+#[test]
+fn a_deep_fade_does_not_move_the_lines() {
+    let d = SyncConfig::default();
+    let off = |cn: f64, t: f32, p: f32| std::thread::spawn(move || lines_in_fades(cn, t, p));
+    let old = off(-7.0, -100.0, -100.0);
+    let new = [-7.0, -5.0, -3.0].map(|cn| (cn, off(cn, d.timing_cn_db, d.period_cn_db)));
+    let old = old.join().unwrap();
+    println!("lines off by up to {old:.3} us in and after fades to -7 dB without the limits");
+    assert!(old > 0.5, "the fade no longer moves lines, so this tests nothing");
+    for (cn, new) in new {
+        let new = new.join().unwrap();
+        println!("C/N {cn}: {new:.3} us with them");
+        assert!(new < 0.12, "C/N {cn}: a line is off by {new:.3} us");
+    }
+}
+
 /// Line-start error against the camera's true line start, over every
 /// emitted line after `from` (coasted lines included: they are shown too):
 /// RMS about the mean in us, and the share of FLYWHEEL lines.
