@@ -580,10 +580,16 @@ impl Weak {
 
     /// Frame rows of the field that need no more input (`off` as in `apply`).
     pub(crate) fn rows_ready(&self, off: usize) -> usize {
-        if !self.on || self.ready >= self.line.len() {
+        // Rows that show none of this colour are only remembered: that may
+        // happen later, the picture does not wait for it.
+        let mut j = self.ready;
+        while j < self.done && self.weight[j] == 0.0 {
+            j += 1;
+        }
+        if !self.on || j >= self.line.len() {
             usize::MAX
         } else {
-            2 * self.ready + off
+            2 * j + off
         }
     }
 
@@ -1001,6 +1007,43 @@ mod tests {
         // After four fields, longer than most dips.
         assert!(without[63] > 15.0, "the dip no longer turns the hue, so this tests nothing");
         assert!(with[63].abs() < 0.5 * without[63], "held back too little");
+    }
+
+    /// On a strong signal the picture does not wait for the remembering.
+    #[test]
+    fn a_strong_signal_is_not_held_back() {
+        use openvrx_core::FieldParity;
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(FieldParity::First);
+        for (db, wait) in [(30.0, 0), (8.0, REACH)] {
+            let (mut noise, mut w) = (Noise(5), Weak::new());
+            for s in 0..40 {
+                let mut f = Field::new(VideoStandard::Ntsc, s, FieldParity::First);
+                w.begin(s, p.active_lines_per_field as usize);
+                for n in 0..f.lines {
+                    let t = (s as f64 * 262.5 + n as f64) * LINE;
+                    let mut v = |a: f64| {
+                        let e = noise.pair(2.0 * 10f64.powf(-0.1 * db));
+                        [(0.068 * (a + e[0])) as f32, (0.068 * e[1]) as f32]
+                    };
+                    let uv = (0..P).map(|_| v(0.5)).collect();
+                    f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(1.0), uv });
+                    f.quality[n].cn_db = db as f32;
+                    f.quality[n].flags = LineFlags(0);
+                }
+                for n in 0..f.lines {
+                    w.step(&f, n, first, &k);
+                    w.advance(false);
+                    if s == 39 && n == first + 100 {
+                        assert!(w.known[90], "the reference is not in use, so this tests nothing");
+                        assert_eq!(w.rows_ready(0), 2 * (101 - wait), "at {db} dB");
+                    }
+                }
+                w.advance(true);
+                assert_eq!(w.rows_ready(0), usize::MAX);
+            }
+        }
     }
 
     /// A hue that really is another one comes in within about half a second.
