@@ -157,6 +157,15 @@ dispatch! {
     }
 }
 
+dispatch! {
+    /// Real and imaginary parts apart.
+    fn split_iq(iq: &[Complex32], re: &mut [f32], im: &mut [f32]) {
+        for ((z, r), i) in iq.iter().zip(re).zip(im) {
+            (*r, *i) = (z.re, z.im);
+        }
+    }
+}
+
 /// Simple FIFO delay line with a fixed delay.
 #[derive(Clone, Debug)]
 struct Delay<T: Copy> {
@@ -302,9 +311,7 @@ impl Middle {
                 let legal = ask.snap.as_ref().and_then(|s| level_range(s, shift_now));
                 f.process(&mut ask.re, &mut ask.im, legal.map(|(a, b)| ((a / k_hz) as f32, (b / k_hz) as f32)), &mut ask.d);
                 if let Some(s) = &mut self.colour {
-                    let (cos, sin) = f.mixer();
-                    mid.colour.mixer[0].extend_from_slice(cos);
-                    mid.colour.mixer[1].extend_from_slice(sin);
+                    f.swap_mixer(&mut mid.colour.mixer);
                     mid.colour_sent = s.submit(&mut mid.colour);
                 }
                 power(&ask.re, &ask.im, &mut ask.envd);
@@ -375,9 +382,10 @@ struct ColourBlock {
 
 impl ColourBlock {
     fn clear(&mut self) {
-        for b in self.wide.iter_mut().chain(&mut self.mixer) {
+        for b in &mut self.wide {
             b.clear();
         }
+        // `mixer` keeps its length: the follower writes over all of it.
         self.out.uv.clear();
     }
 
@@ -1147,7 +1155,9 @@ impl RxDsp {
         im.clear();
         words.clear();
         self.unpack.push(data, &mut re, &mut im, want_words.then_some(&mut words));
-        self.run(&mut re, &mut im, want_words.then_some(&words[..]), host_ns, out);
+        out.append(&mut self.held);
+        self.run_blocks(&mut re, &mut im, want_words.then_some(&words[..]), host_ns, out);
+        self.end_push(out);
         self.re = re;
         self.im = im;
         self.words = words;
@@ -1160,11 +1170,16 @@ impl RxDsp {
         let t0 = Instant::now();
         let mut re = std::mem::take(&mut self.re);
         let mut im = std::mem::take(&mut self.im);
-        re.clear();
-        im.clear();
-        re.extend(iq.iter().map(|z| z.re));
-        im.extend(iq.iter().map(|z| z.im));
-        self.run(&mut re, &mut im, None, host_ns, out);
+        out.append(&mut self.held);
+        // Block by block, so that a block is still in the cache when it is
+        // worked on.
+        for part in iq.chunks(self.block()) {
+            re.resize(part.len(), 0.0);
+            im.resize(part.len(), 0.0);
+            split_iq(part, &mut re, &mut im);
+            self.run_blocks(&mut re, &mut im, None, host_ns, out);
+        }
+        self.end_push(out);
         self.re = re;
         self.im = im;
         self.account(t0);
@@ -1185,9 +1200,13 @@ impl RxDsp {
         }
     }
 
-    fn run(&mut self, re: &mut [f32], im: &mut [f32], words: Option<&[u16]>, host_ns: u64, out: &mut Vec<LineRecord>) {
-        out.append(&mut self.held);
-        let b = self.cfg.block.max(256);
+    /// Processing block in samples.
+    fn block(&self) -> usize {
+        self.cfg.block.max(256)
+    }
+
+    fn run_blocks(&mut self, re: &mut [f32], im: &mut [f32], words: Option<&[u16]>, host_ns: u64, out: &mut Vec<LineRecord>) {
+        let b = self.block();
         let mut pos = 0;
         while pos < re.len() {
             let e = (pos + b).min(re.len());
@@ -1201,6 +1220,9 @@ impl RxDsp {
             self.submit(mid);
             pos = e;
         }
+    }
+
+    fn end_push(&mut self, out: &mut Vec<LineRecord>) {
         if !self.overlap {
             self.finish_back(0, out);
         }

@@ -424,12 +424,14 @@ impl Follow {
         self.cutoff_hz
     }
 
-    /// Cosine and sine of the angles the last block was mixed down by, and
-    /// how many samples they are behind the input.
-    pub fn mixer(&self) -> (&[f32], &[f32]) {
-        (&self.cos, &self.sin)
+    /// Cosine and sine of the angles the last block was mixed down by, in
+    /// exchange for two buffers to write the next ones into.
+    pub fn swap_mixer(&mut self, [cos, sin]: &mut [Vec<f32>; 2]) {
+        std::mem::swap(&mut self.cos, cos);
+        std::mem::swap(&mut self.sin, sin);
     }
 
+    /// How many samples those angles are behind the input.
     pub fn mixer_delay(&self) -> usize {
         self.est.delay()
     }
@@ -473,11 +475,26 @@ impl Follow {
     /// 0 Hz, whose envelope the click repair judges. `d`: rad per sample in
     /// the input's frame. `legal`: range the first frequency is held to
     /// before it is smoothed, so a slip pulls the estimate less.
+    ///
+    /// Works through the block in pieces, so that all it touches stays in the
+    /// first-level cache.
     pub fn process(&mut self, re: &mut [f32], im: &mut [f32], legal: Option<(f32, f32)>, d: &mut [f32]) {
+        // Whole groups of eight for `mix_down`: the result does not depend on it.
+        const PIECE: usize = 512;
         let n = re.len();
-        if n == 0 {
-            return;
+        let (mut cos, mut sin) = (std::mem::take(&mut self.cos), std::mem::take(&mut self.sin));
+        cos.resize(n, 0.0);
+        sin.resize(n, 0.0);
+        for from in (0..n).step_by(PIECE) {
+            let part = from..(from + PIECE).min(n);
+            let mixer = (&mut cos[part.clone()], &mut sin[part.clone()]);
+            self.piece(&mut re[part.clone()], &mut im[part.clone()], legal, mixer, &mut d[part]);
         }
+        (self.cos, self.sin) = (cos, sin);
+    }
+
+    fn piece(&mut self, re: &mut [f32], im: &mut [f32], legal: Option<(f32, f32)>, (cos, sin): (&mut [f32], &mut [f32]), d: &mut [f32]) {
+        let n = re.len();
         self.d1.resize(n, 0.0);
         self.w.resize(n, 0.0);
         crate::vmath::polar(re, im, self.prev_in, &mut self.d1);
@@ -488,9 +505,7 @@ impl Follow {
         self.est.process(&self.d1, &mut self.w);
         self.xr.extend_from_slice(re);
         self.xi.extend_from_slice(im);
-        self.cos.resize(n, 0.0);
-        self.sin.resize(n, 0.0);
-        self.phase = mix_down(&self.xr[..n], &self.xi[..n], &self.w, self.phase, re, im, &mut self.cos, &mut self.sin);
+        self.phase = mix_down(&self.xr[..n], &self.xi[..n], &self.w, self.phase, re, im, cos, sin);
         self.xr.drain(..n);
         self.xi.drain(..n);
         self.fi.process_in_place(re);
