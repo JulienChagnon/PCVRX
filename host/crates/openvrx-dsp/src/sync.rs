@@ -1655,6 +1655,14 @@ impl Tbc {
         let mut line_end = self.t;
         if let Some(jt) = jump_to {
             line_end = t_start + self.p;
+            // Lines in another place may be those of another camera, which has
+            // a line rate of its own. Held to the old one, its weak lines ran
+            // out of the gate again and again. (Most relocks after a fade only
+            // measure the levels again and find the lines where they were.)
+            let moved = (jt - pred) / self.p;
+            if (moved - moved.round()).abs() * self.p > self.us(self.cfg.gate_min_us as f64) {
+                self.long_p = LongPeriod::default();
+            }
             self.t = jt;
             self.cut_off = 0.0;
             self.cov = [0.05, 0.0, self.cov[2].max(1e-4)];

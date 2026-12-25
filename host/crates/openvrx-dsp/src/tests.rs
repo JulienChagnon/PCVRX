@@ -582,6 +582,40 @@ fn a_deep_fade_does_not_move_the_lines() {
     }
 }
 
+/// Line errors (us, about their mean: RMS and largest) of a camera that
+/// appears at C/N `cn` after another one of another line rate has gone.
+fn lines_of_a_second_camera(cn: f64, ppm: (f64, f64)) -> (f64, f64) {
+    let spec = |tx_ppm, start_us| SigSpec { cn_db: Some(20.0), rms_adc: 60.0, tx_ppm, start_us, ..SigSpec::default() };
+    let first = spec(ppm.0, 30.0);
+    let mut r = run(first.clone(), cfg_for(&first), secs(&first, 0.6), 4096);
+    r.gen.set_cn(Some(-40.0));
+    feed(&mut r, secs(&first, 0.1), 4096);
+    let begin = secs(&first, 0.6) + secs(&first, 0.1);
+    r.gen = SigGen::new(spec(ppm.1, 47.0));
+    r.gen.set_cn(Some(cn));
+    // Half a second to find it.
+    feed(&mut r, secs(&first, 0.5), 4096);
+    let from = r.lines.len();
+    feed(&mut r, secs(&first, 0.5), 4096);
+    let us = 1e6 / r.gen.sample_rate();
+    let mut tail = r.lines.split_off(from);
+    tail.iter_mut().for_each(|l| l.src_position -= begin as f64);
+    let errs: Vec<f64> = tail.iter().map(|l| (l.src_position - nearest(&r, l).h0) * us).collect();
+    let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+    let rms = (errs.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / errs.len() as f64).sqrt();
+    println!("C/N {cn}, {ppm:?} ppm: mean {mean:.3} us, rms {rms:.3}, {} relocks", r.dsp.stats().relocks);
+    (rms, errs.iter().fold(0.0, |a, e| a.max((e - mean).abs())))
+}
+
+/// Weak lines keep the line rate of the strong ones before them. That is of
+/// no use to another camera: its lines ran out of the gate again and again.
+#[test]
+fn a_second_camera_brings_its_own_line_rate() {
+    let runs = [(-40.0, 40.0), (40.0, 40.0)].map(|ppm| std::thread::spawn(move || lines_of_a_second_camera(3.0, ppm)));
+    let [new, same] = runs.map(|r| r.join().unwrap());
+    assert!(new.0 < 1.5 * same.0 + 0.01, "{new:?} us, {same:?} at the same rate");
+}
+
 /// Line-start error against the camera's true line start, over every
 /// emitted line after `from` (coasted lines included: they are shown too):
 /// RMS about the mean in us, and the share of FLYWHEEL lines.
