@@ -463,29 +463,33 @@ fn black_keeps_moving_in_a_fade() {
 /// in excess added up: after seconds without a signal black was far off.
 #[test]
 fn black_stays_through_a_long_absence() {
-    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
-    let mut cfg = cfg_for(&spec);
-    cfg.sync.level_noise_ire = 0.5;
-    let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
-    let (len, mut fed, mut black) = (r.gen.line_samples(), 0.0, Vec::new());
-    for k in 0..18 * 525 {
-        // Moves fastest where one field ends and the next begins.
-        let at = (k % 525 + 10) as f64 % 262.5;
-        let swing = 24.0 * if at < 20.0 { at / 20.0 - 0.5 } else { 0.5 - (at - 20.0) / 242.5 };
-        r.gen.set_modulation(1.0, -1.0e6 + swing * 6.7e6 / 140.0);
-        r.gen.set_cn(Some(if k < 8 * 525 { 20.0 } else { -12.0 }));
-        let n = ((k + 1) as f64 * len - fed) as usize & !1;
-        fed += n as f64;
-        feed(&mut r, n, n);
-        if k >= 8 * 525 && k % 525 == 100 {
-            let (tip, blank) = r.dsp.snap.levels.expect("levels");
-            black.push((blank, (blank - tip) / 40.0));
+    for standard in [VideoStandard::Ntsc, VideoStandard::Pal] {
+        let spec = SigSpec { standard, cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
+        let mut cfg = cfg_for(&spec);
+        cfg.sync.level_noise_ire = 0.5;
+        let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
+        let (len, mut fed, mut black) = (r.gen.line_samples(), 0.0, Vec::new());
+        let frame = standard.params().lines_per_frame as usize;
+        let field = 0.5 * frame as f64;
+        for k in 0..18 * frame {
+            // Moves fastest where one field ends and the next begins.
+            let at = (k % frame + 10) as f64 % field;
+            let swing = 24.0 * if at < 20.0 { at / 20.0 - 0.5 } else { 0.5 - (at - 20.0) / (field - 20.0) };
+            r.gen.set_modulation(1.0, -1.0e6 + swing * 6.7e6 / 140.0);
+            r.gen.set_cn(Some(if k < 8 * frame { 20.0 } else { -12.0 }));
+            let n = ((k + 1) as f64 * len - fed) as usize & !1;
+            fed += n as f64;
+            feed(&mut r, n, n);
+            if k >= 8 * frame && k % frame == 100 {
+                let (tip, blank) = r.dsp.snap.levels.expect("levels");
+                black.push((blank, (blank - tip) / standard.params().sync_ire.abs() as f64));
+            }
         }
+        let ire = black[0].1;
+        let off = black.iter().map(|b| ((b.0 - black[0].0) / ire).abs()).fold(0.0, f64::max);
+        println!("{standard:?}: black moved by up to {off:.2} IRE in {} frames without a signal", black.len());
+        assert!(off < 1.0, "{standard:?}: black moved by {off:.2} IRE without a signal");
     }
-    let ire = black[0].1;
-    let off = black.iter().map(|b| ((b.0 - black[0].0) / ire).abs()).fold(0.0, f64::max);
-    println!("black moved by up to {off:.2} IRE in {} frames without a signal", black.len());
-    assert!(off < 1.0, "black moved by {off:.2} IRE without a signal");
 }
 
 /// Black of the picture does not depend on the signal's strength: the level
