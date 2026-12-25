@@ -326,8 +326,15 @@ dispatch! {
             }
             let m = (SLOW - at).min(n - done);
             let step = (ends.1 - ends.0) / SLOW as f32;
-            for (i, o) in y[done..done + m].iter_mut().enumerate() {
-                *o = ends.0 + step * (at + i) as f32;
+            // The whole line at once, of which a block's first and last can
+            // need a part.
+            let mut line = [0.0f32; SLOW];
+            for (i, o) in line.iter_mut().enumerate() {
+                *o = ends.0 + step * i as f32;
+            }
+            match <&mut [f32; SLOW]>::try_from(&mut y[done..done + m]) {
+                Ok(o) => *o = line,
+                Err(_) => y[done..done + m].copy_from_slice(&line[at..at + m]),
             }
             done += m;
             at = (at + m) % SLOW;
