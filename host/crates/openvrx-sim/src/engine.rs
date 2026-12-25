@@ -447,6 +447,24 @@ impl Engine {
             }
         }
 
+        // What the app logs at the start of an adapter recording: where the
+        // channel sits and the scale of the 8-bit samples.
+        for (ri, rx) in self.rxs.iter().enumerate() {
+            let (Some(a), true) = (&rx.cfg.adapter, plans[ri].m_lo == 0) else {
+                continue;
+            };
+            let mut log = |kind: &str, fields: Value| {
+                let fields = fields.as_object().cloned().unwrap_or_default();
+                let kind = EventKind::Other { kind: kind.into(), fields };
+                chunk.events.push(Event::new(Some(ri as RxId), self.start_host_ns[ri], Some(0), kind));
+            };
+            if ri == 0 {
+                let centre = self.cfg.vtx.channel_mhz as f64 * 1e6 - a.if_hz;
+                log("wifi_shift", json!({ "hz": a.if_hz, "centre_hz": centre }));
+            }
+            log("wifi_scale", json!({ "gain": 1.0 }));
+        }
+
         // Session markers by rx0 time.
         let t_end_s = plans[0].m_hi as f64 / BUS_HZ;
         while self.marker_next < self.markers.len() && self.markers[self.marker_next].0 < t_end_s {

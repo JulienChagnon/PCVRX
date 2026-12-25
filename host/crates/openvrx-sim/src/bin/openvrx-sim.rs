@@ -24,7 +24,7 @@ struct Cli {
     /// Start from a JSON SimConfig file (options below override it).
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Start from a named preset (clean|edge|flyout|diversity|multipath|demo|glitch).
+    /// Start from a named preset (clean|edge|flyout|diversity|multipath|demo|glitch|adapter).
     #[arg(long)]
     sim_preset: Option<String>,
     /// Print the resulting configuration as JSON and exit.
@@ -46,7 +46,7 @@ struct Cli {
     /// Mean C/N in dB per 20 MHz channel.
     #[arg(long)]
     cn: Option<f64>,
-    /// bars | ramp | multiburst | zoneplate | scene | black | flat:Y | image:PATH | video:PATH
+    /// bars | ramp | multiburst | zoneplate | scene | black | flat:Y | image:PATH | video:PATH | raw:PATH
     #[arg(long)]
     picture: Option<PictureConfig>,
     /// Draw the FPV OSD overlay.

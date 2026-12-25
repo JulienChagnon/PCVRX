@@ -21,7 +21,9 @@
 //! option; gain-dependent I DC offset, 10-bit quantisation and clipping
 //! with a gain loop; the sampling-phase lottery with per-lane skew; clock
 //! slips and divider changes; USB loss; lane encoding for every preset;
-//! multi-receiver diversity scenarios; events and truth output.
+//! multi-receiver diversity scenarios; events and truth output. A receiver
+//! can also be one antenna of a Wi-Fi adapter ([`AdapterConfig`], preset
+//! `adapter`) instead of the C5.
 //!
 //! Entry points: [`generate`] (write a recording), [`Engine`] (chunked
 //! generation) and [`SimSource`] (real-time `RawBlock` stream for demo
@@ -39,7 +41,7 @@ pub mod source;
 pub mod tx;
 
 pub use config::{
-    Action, Agc, AntennaPattern, ChannelConfig, ChannelFilter, CvbsConfig, Fading, FadingKind, Lottery,
+    Action, AdapterConfig, Agc, AntennaPattern, ChannelConfig, ChannelFilter, CvbsConfig, Fading, FadingKind, Lottery,
     Multipath, PictureConfig, PreEmphasis, RxConfig, SamplingConfig, Scenario, ScheduledEvent, SimConfig,
     UsbLoss, VtxConfig,
 };

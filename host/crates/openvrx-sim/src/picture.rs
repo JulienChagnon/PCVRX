@@ -83,6 +83,7 @@ pub fn build(cfg: &PictureConfig, osd: bool, geo: Geometry) -> Result<Box<dyn Pi
         )),
         PictureConfig::Image { path } => Box::new(StillImage::load(path, geo)?),
         PictureConfig::Video { path } => Box::new(FfmpegVideo::spawn(path, geo)?),
+        PictureConfig::Raw { path } => Box::new(RawFrames::open(path, geo)?),
     };
     Ok(if osd { Box::new(Osd { inner, geo }) } else { inner })
 }
@@ -494,6 +495,70 @@ impl Drop for FfmpegVideo {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Ready-made picture samples (`PictureConfig::Raw`), one frame per field.
+struct RawFrames {
+    geo: Geometry,
+    field_hz: f64,
+    file: std::io::BufReader<std::fs::File>,
+    buf: Vec<u8>,
+    index: Option<u64>,
+    ended: bool,
+}
+
+impl RawFrames {
+    fn open(path: &str, geo: Geometry) -> Result<RawFrames, SimError> {
+        let file = std::fs::File::open(path).map_err(|e| SimError::Picture(format!("{path}: {e}")))?;
+        Ok(RawFrames {
+            geo,
+            field_hz: geo.standard.params().field_hz,
+            file: std::io::BufReader::with_capacity(1 << 20, file),
+            buf: vec![0; geo.width * geo.height * 6],
+            index: None,
+            ended: false,
+        })
+    }
+
+    /// Reads one frame; at the end of the stream the last one stays.
+    fn next_frame(&mut self) -> Result<(), SimError> {
+        let mut next = vec![0u8; self.buf.len()];
+        let mut got = 0;
+        while got < next.len() {
+            match self.file.read(&mut next[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(SimError::Picture(format!("raw picture: {e}"))),
+            }
+        }
+        if got == next.len() {
+            self.buf = next;
+        } else if got > 0 || self.index.is_none() {
+            return Err(SimError::Picture(format!("raw picture: {got} bytes of a frame of {}", next.len())));
+        } else {
+            self.ended = true;
+        }
+        Ok(())
+    }
+}
+
+impl PictureSource for RawFrames {
+    fn render(&mut self, t: f64, rows: &[usize], out: &mut [Yuv]) -> Result<(), SimError> {
+        let want = (t * self.field_hz + 1e-6).floor().max(0.0) as u64;
+        while !self.ended && self.index.is_none_or(|i| i < want) {
+            self.next_frame()?;
+            self.index = Some(self.index.map_or(0, |i| i + 1));
+        }
+        let w = self.geo.width;
+        let v = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]) as f32 / 8192.0;
+        for (px, &r) in out.chunks_exact_mut(w).zip(rows) {
+            for (o, b) in px.iter_mut().zip(self.buf[r * w * 6..].chunks_exact(6)) {
+                *o = Yuv { y: v(b), u: v(&b[2..]), v: v(&b[4..]) };
+            }
+        }
+        Ok(())
     }
 }
 
