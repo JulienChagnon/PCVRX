@@ -453,35 +453,73 @@ fn grade_hp(
     } else {
         samples
     };
-    let t2 = thr * thr;
-    let c2 = click_thr * click_thr;
     let mut d = vec![0.0f32; n];
-    for k in 0..n {
-        // The window always holds four samples: it slides at the line ends
-        // instead of clamping, so a period-4 subcarrier has the same box mean
-        // (the DC) at every sample and the comb nulls it line-wide.
-        let a = k.saturating_sub(2).min(n.saturating_sub(4));
-        let b = (a + 4).min(n);
-        let m = src[a..b].iter().sum::<f32>() / (b - a) as f32;
-        d[k] = src[k] - m;
+    box_residual(src, 4, 2, &mut d);
+    // The comb reference d[k - 4] has no sample before the line starts:
+    // mirror it from the other end of the line, or drop it on lines too
+    // short to hold the delay.
+    let head = n.min(4);
+    let mut start = [0.0f32; 4];
+    for (k, r) in start[..head].iter_mut().enumerate() {
+        *r = d[k] - d.get(k + 4).copied().unwrap_or(0.0);
     }
-    for k in 0..n {
-        // The comb reference d[k - 4] has no sample before the line starts:
-        // mirror it from the other end of the line, or drop it on lines too
-        // short to hold the delay.
-        let prev = if k >= 4 {
-            d[k - 4]
-        } else if k + 4 < n {
-            d[k + 4]
-        } else {
-            0.0
+    raise(&mut dmg[..head], &start[..head], &[], thr, click_thr);
+    raise(&mut dmg[head..], &d[head..], &d[..n - head], thr, click_thr);
+}
+
+dispatch! {
+    /// `out[k]` = `x[k]` minus the mean of the `len` samples (3 or 4) from
+    /// `x[k - back]` on. The window slides at the line ends instead of
+    /// clamping, so it always holds `len` samples: a period-4 subcarrier then
+    /// has the same box mean (the DC) at every sample and the comb of
+    /// `grade_hp` nulls it line-wide.
+    fn box_residual(x: &[f32], len: usize, back: usize, out: &mut [f32]) {
+        let n = x.len();
+        let at = |k: usize| {
+            let a = k.saturating_sub(back).min(n.saturating_sub(len));
+            let b = (a + len).min(n);
+            x[k] - x[a..b].iter().sum::<f32>() / (b - a) as f32
         };
-        let r = d[k] - prev;
-        let r2 = r * r;
-        if click_thr > 0.0 && r2 > c2 {
-            dmg[k] = dmg[k].max(damage::CLICK);
-        } else if r2 > t2 {
-            dmg[k] = dmg[k].max(damage::NOISY);
+        // Whole windows, then the ends.
+        let m = (n + 1).saturating_sub(len);
+        if m > 0 {
+            let (a, b, c, d) = (&x[..m], &x[1..1 + m], &x[2..2 + m], &x[len - 1..len - 1 + m]);
+            let (mid, o) = (&x[back..back + m], &mut out[back..back + m]);
+            if len == 4 {
+                for k in 0..m {
+                    o[k] = mid[k] - (a[k] + b[k] + c[k] + d[k]) / 4.0;
+                }
+            } else {
+                for k in 0..m {
+                    o[k] = mid[k] - (a[k] + b[k] + c[k]) / 3.0;
+                }
+            }
+        }
+        for k in (0..back.min(n)).chain((back + m).min(n)..n) {
+            out[k] = at(k);
+        }
+    }
+}
+
+dispatch! {
+    /// Raises the damage where |x - y| (or |x|, `y` empty) is over `thr` to
+    /// at least `NOISY`, over `click_thr` (when > 0) to at least `CLICK`.
+    fn raise(dmg: &mut [u8], x: &[f32], y: &[f32], thr: f32, click_thr: f32) {
+        let t2 = thr * thr;
+        let c2 = if click_thr > 0.0 { click_thr * click_thr } else { f32::INFINITY };
+        let grade = |d: &mut u8, r: f32| {
+            let r2 = r * r;
+            let noisy = if r2 > t2 { damage::NOISY } else { 0 };
+            *d = (*d).max(if r2 > c2 { damage::CLICK } else { noisy });
+        };
+        if y.is_empty() {
+            for (d, &x) in dmg.iter_mut().zip(x) {
+                grade(d, x);
+            }
+        } else {
+            for ((d, &x), &y) in dmg.iter_mut().zip(x).zip(y) {
+                grade(d, x - y);
+            }
         }
     }
 }
@@ -495,23 +533,9 @@ fn grade_hp(
 /// grade it keeps no comb, so a saturated subcarrier passes: the threshold is
 /// what separates noise from picture.
 fn grade_fm(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
-    let n = samples.len();
-    let t2 = thr * thr;
-    let c2 = click_thr * click_thr;
-    for k in 0..n {
-        // The window always holds three samples: it slides at the line ends
-        // instead of clamping.
-        let a = k.saturating_sub(1).min(n.saturating_sub(3));
-        let b = (a + 3).min(n);
-        let s = samples[a..b].iter().sum::<f32>() / (b - a) as f32;
-        let r = samples[k] - s;
-        let r2 = r * r;
-        if click_thr > 0.0 && r2 > c2 {
-            dmg[k] = dmg[k].max(damage::CLICK);
-        } else if r2 > t2 {
-            dmg[k] = dmg[k].max(damage::NOISY);
-        }
-    }
+    let mut r = vec![0.0f32; samples.len()];
+    box_residual(samples, 3, 1, &mut r);
+    raise(dmg, &r, &[], thr, click_thr);
 }
 
 impl Tbc {
