@@ -697,8 +697,9 @@ impl Weak {
         let share = update(&x, gain, nv, cut, far, &mut self.mean[j], &mut self.var[j]);
         self.changed += (share - self.changed) / 12.0;
         // At the weakest, leftover noise is wide enough to look like
-        // blotches of colour: ask for more than the noise power there.
-        let doubt = 2.5 - 1.5 * smoothstep(-1.0, 4.0, self.cn);
+        // blotches of colour: ask for more than the noise power there. (With
+        // still more of it grey walls get calmer, but pale colours go too.)
+        let doubt = 3.0 - smoothstep(-1.0, 4.0, self.cn);
         shrink(&self.mean[j], &self.var[j], doubt, &mut self.shown[j]);
     }
 
@@ -1246,6 +1247,60 @@ mod tests {
         println!("most colour shown: {:.2?}", &shown[36..]);
         assert!(shown[39] > 0.4, "no colour before, so this tests nothing");
         assert!(shown[40..].iter().all(|&c| c < 0.1), "{:?}", &shown[40..]);
+    }
+
+    /// Leftover noise must not tint a grey wall, and a pale colour beside it
+    /// must not be taken for that.
+    #[test]
+    fn a_grey_wall_stays_grey_beside_a_pale_colour() {
+        use openvrx_core::FieldParity;
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(FieldParity::First);
+        let mut seen = Vec::new();
+        for (db, most, least) in [(6.0, 0.003, 0.09), (-3.0, 0.0018, 0.025)] {
+            let (mut noise, mut w) = (Noise(17), Weak::new());
+            let (mut wall, mut pale, mut rows) = (0.0f64, 0.0f64, 0.0f64);
+            for s in 0..120 {
+                let mut f = Field::new(VideoStandard::Ntsc, s, FieldParity::First);
+                w.begin(s, p.active_lines_per_field as usize);
+                for n in 0..f.lines {
+                    let t = (s as f64 * 262.5 + n as f64) * LINE;
+                    // Stronger at first, for the reference.
+                    let db = if s < 40 { 12.0 } else { db };
+                    let keep = left(10f64.powf(0.1 * db));
+                    // The filter before leaves noise that is alike over about
+                    // four points: that is what makes blotches.
+                    let e: Vec<[f64; 2]> = (0..P + 4).map(|_| noise.pair(0.5 * 10f64.powf(-0.1 * db))).collect();
+                    let v = |i: usize, a: f64| {
+                        let sum = |c: usize| e[i..i + 4].iter().map(|e| e[c]).sum::<f64>();
+                        [(0.068 * (a * keep + sum(0))) as f32, (0.068 * sum(1)) as f32]
+                    };
+                    let uv = (0..P).map(|i| v(i, if i < P / 2 { 0.0 } else { 0.2 })).collect();
+                    f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(P, 1.0), uv });
+                    f.quality[n].cn_db = db as f32;
+                    f.quality[n].flags = LineFlags(0);
+                }
+                for n in 0..f.lines {
+                    w.step(&f, n, first, &k);
+                    w.advance(false);
+                }
+                w.advance(true);
+                if s >= 80 {
+                    let points = (P / 2 - 16) as f64;
+                    for r in &w.shown[20..220] {
+                        wall += (8..P / 2 - 8).map(|i| r.re[i].hypot(r.im[i]) as f64).sum::<f64>() / points;
+                        pale += (P / 2 + 8..P - 8).map(|i| r.re[i] as f64).sum::<f64>() / points;
+                        rows += 1.0;
+                    }
+                }
+            }
+            let (wall, pale) = (wall / rows, pale / rows);
+            println!("at {db} dB: {wall:.4} of tint on the wall, the colour of 0.2 shown as {pale:.3}");
+            seen.push((wall < most, pale > least));
+        }
+        assert!(seen.iter().all(|s| s.0), "tint on the wall");
+        assert!(seen.iter().all(|s| s.1), "the pale colour is gone");
     }
 
     /// On a strong signal the picture does not wait for the remembering.
