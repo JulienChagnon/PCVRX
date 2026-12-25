@@ -206,13 +206,17 @@ impl LongPeriod {
     }
 }
 
-/// How black moves from line to line within a field. The coupling of an FPV
-/// camera or transmitter lets it swing by ten IRE and more, nearly the same
-/// way in every field, as long as the scene is.
+/// How a tracked level (black, sync tip) moves from line to line within a
+/// field. The coupling of an FPV camera or transmitter lets it swing by ten
+/// IRE and more, nearly the same way in every field, as long as the scene is.
 #[derive(Clone, Debug, Default)]
 struct Sway {
     d: Vec<f64>,
     sum: f64,
+    /// How far the level stays behind its readings on each line of a strong
+    /// signal. Weak lines must stay behind as far: closer to the readings, a
+    /// picture got brighter or darker each time the signal turned weak.
+    behind: Vec<f64>,
 }
 
 impl Sway {
@@ -230,6 +234,17 @@ impl Sway {
         let c = Self::ALPHA * (d - self.d[line]);
         self.d[line] += c;
         self.sum += c;
+    }
+
+    fn learn_behind(&mut self, line: usize, left: f64) {
+        if self.behind.len() <= line {
+            self.behind.resize(line + 1, 0.0);
+        }
+        self.behind[line] += Self::ALPHA * (left - self.behind[line]);
+    }
+
+    fn behind(&self, line: usize) -> f64 {
+        self.behind.get(line).copied().unwrap_or(0.0)
     }
 
     /// The move on `line`, without the drift from field to field.
@@ -328,8 +343,9 @@ pub struct Tbc {
     /// outside a short fade.
     cn_slow: f32,
     long_p: LongPeriod,
-    sway: Sway,
-    /// Lines in a row good enough to learn it from.
+    sway_blank: Sway,
+    sway_tip: Sway,
+    /// Lines in a row good enough to learn them from.
     good_run: u32,
     /// Whether the line now due could show its pulse at 0H (`slot0`).
     slot0_timed: bool,
@@ -687,7 +703,8 @@ impl Tbc {
             noise_cn: 0.0,
             cn_slow: 0.0,
             long_p: LongPeriod::default(),
-            sway: Sway::default(),
+            sway_blank: Sway::default(),
+            sway_tip: Sway::default(),
             good_run: 0,
             slot0_timed: true,
             fly_run: 0,
@@ -2003,12 +2020,15 @@ impl Tbc {
         let kind0_lv =
             if faint && picture && kind0 == PulseKind::None && self.levels_hold() { PulseKind::H } else { kind0 };
         let kind_lv = if kind0_lv == PulseKind::Eq && picture { PulseKind::H } else { kind0_lv };
-        let blank_was = self.lv.blank.x;
+        let (blank_was, tip_was) = (self.lv.blank.x, self.lv.tip.x);
+        // How far behind the readings the levels belong on this line.
+        let (mut blank_behind, mut tip_behind) = (0.0, 0.0);
         if faint {
-            let d = self.sway.step(field_line);
-            self.lv.blank.x += d;
-            self.lv.tip.x += d;
+            self.lv.blank.x += self.sway_blank.step(field_line);
+            self.lv.tip.x += self.sway_tip.step(field_line);
+            (blank_behind, tip_behind) = (self.sway_blank.behind(field_line), self.sway_tip.behind(field_line));
         }
+        let (mut blank_left, mut tip_left) = (None, None);
         let (bw0, bw1) = match kind_lv {
             PulseKind::Eq => (self.us(par.eq_pulse_us + 0.6), self.us(0.5 * 1e6 / par.line_hz - 1.6)),
             _ => self.blank_window(par),
@@ -2053,8 +2073,9 @@ impl Tbc {
                 let r = k * (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
                 let before = self.lv.blank.x;
-                if self.lv.blank.update(m, r, q_b, gate) {
+                if self.lv.blank.update(m - blank_behind, r, q_b, gate) {
                     noise_meas.push(var);
+                    blank_left = Some(m - self.lv.blank.x);
                     // A shift of the whole signal (the camera's coupling, the carrier) moves the tip as
                     // well. Left behind, the tip soon fails its own gate, and the depth, which sets the
                     // gain, stays wrong by a quarter for dozens of lines.
@@ -2066,14 +2087,22 @@ impl Tbc {
             if let Some((m, var, n)) = self.mean_range(t0 + tw0, t0 + tw1) {
                 let r = k * (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
-                if self.lv.tip.update(m, r, 0.25 * q_b, gate) {
+                if self.lv.tip.update(m - tip_behind, r, 0.25 * q_b, gate) {
                     noise_meas.push(var);
+                    tip_left = Some(m - self.lv.tip.x);
                 }
             }
         }
         self.good_run = if relock || self.cn_avg < Sway::LEAST_CN_DB { 0 } else { self.good_run.saturating_add(1) };
         if self.good_run > Sway::SETTLE {
-            self.sway.learn(field_line, self.lv.blank.x - blank_was);
+            self.sway_blank.learn(field_line, self.lv.blank.x - blank_was);
+            self.sway_tip.learn(field_line, self.lv.tip.x - tip_was);
+            if let Some(d) = blank_left.filter(|_| !faint) {
+                self.sway_blank.learn_behind(field_line, d);
+            }
+            if let Some(d) = tip_left.filter(|_| !faint) {
+                self.sway_tip.learn_behind(field_line, d);
+            }
         }
         if !noise_meas.is_empty() {
             let v = noise_meas.iter().sum::<f64>() / noise_meas.len() as f64;

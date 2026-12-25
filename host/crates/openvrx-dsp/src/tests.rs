@@ -458,6 +458,47 @@ fn black_keeps_moving_in_a_fade() {
     assert!(moving < still + 5.0, "black off by {moving:.1} IRE, {still:.1} on a still level");
 }
 
+/// Black of the picture does not depend on the signal's strength: the level
+/// stays behind a moving black, and has to stay as far behind on weak lines,
+/// or the picture flickers whenever the signal turns weak.
+#[test]
+fn a_weak_field_is_as_bright_as_a_strong_one() {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
+    let (len, mut fed) = (r.gen.line_samples(), 0.0);
+    let weak = |k: usize| k > 8 * 525 && k % 1050 < 525;
+    for k in 0..32 * 525 {
+        let at = (k % 525) as f64 % 262.5;
+        let black = 24.0 * if at < 40.0 { at / 40.0 - 0.5 } else { 0.5 - (at - 40.0) / 222.5 };
+        r.gen.set_modulation(1.0, -1.0e6 + black * 6.7e6 / 140.0);
+        r.gen.set_cn(Some(if weak(k) { 4.0 } else { 10.0 }));
+        let n = ((k + 1) as f64 * len - fed) as usize & !1;
+        fed += n as f64;
+        feed(&mut r, n, n);
+    }
+    // Mean porch of each stretch of 21 lines, strong and weak.
+    let mut sums = vec![[(0f32, 0f32); 2]; 26];
+    for l in r.lines.iter().filter(|l| !l.quality.flags.contains(LineFlags::VBI)) {
+        let k = (l.src_position / len) as usize;
+        // Whole frames only, without the lines on which the strength changes.
+        if k < 10 * 525 || !(30..495).contains(&(k % 525)) {
+            continue;
+        }
+        let s = &mut sums[k % 525 / 21][usize::from(weak(k))];
+        s.0 += l.samples[108..118].iter().sum::<f32>() / 10.0;
+        s.1 += 1.0;
+    }
+    let worst = sums
+        .iter()
+        .filter(|s| s[0].1 > 50.0 && s[1].1 > 50.0)
+        .map(|s| (s[1].0 / s[1].1 - s[0].0 / s[0].1).abs())
+        .fold(0.0, f32::max);
+    println!("black of weak fields differs by up to {worst:.2} IRE");
+    assert!(worst > 0.0 && worst < 0.7, "black of weak fields differs by {worst:.2} IRE");
+}
+
 /// Largest error of black (IRE, seven lines averaged) on lines whose back
 /// porch alone is noise.
 fn black_without_the_porch(reading_cn_db: f32) -> f32 {
