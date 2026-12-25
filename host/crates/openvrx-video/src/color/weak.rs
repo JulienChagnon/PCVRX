@@ -521,8 +521,9 @@ impl Weak {
         let amp = self.reference.amp as f32;
         // Half the phase swing of a burst of 3 IRE at the usual deviation.
         self.known[j] = self.reference.locked;
-        // Without a reference the last colour is still shown, and fades.
-        self.held *= 1.0 - 1.0 / HOLD_LINES;
+        // Without a trusted reference the last colour is still shown, and
+        // fades. Not after a new start: that is another picture.
+        self.held *= if self.reference.locked { 1.0 - 1.0 / HOLD_LINES } else { 0.0 };
         if amp > 0.013 && trust > TRUST.0 {
             self.held = self.held.max(smoothstep(TRUST.0, TRUST.1, trust));
         } else {
@@ -1206,6 +1207,45 @@ mod tests {
         println!("shown after the carrier went: {:.2?}", &size[58..90]);
         assert!(size[60] > 0.2, "gone at once");
         assert!(size[90..].iter().all(|&s| s < 0.05), "{:?}", &size[90..]);
+    }
+
+    /// A receiver that starts over (another channel, a long gap) has another
+    /// picture: the last colour is not held over that one.
+    #[test]
+    fn colour_does_not_outlive_the_reference_it_was_read_against() {
+        use openvrx_core::FieldParity;
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(FieldParity::First);
+        let (mut noise, mut w) = (Noise(17), Weak::new());
+        let mut shown = Vec::new();
+        for s in 0..44u64 {
+            // From field 40 on another camera, a second later, without colour.
+            let new = s >= 40;
+            let mut f = Field::new(VideoStandard::Ntsc, if new { s - 40 } else { s }, FieldParity::First);
+            w.begin(f.seq, p.active_lines_per_field as usize);
+            for n in 0..f.lines {
+                let t = (s as f64 * 262.5 + n as f64) * LINE + if new { 1.0 } else { 0.0 };
+                let mut v = |a: f64| {
+                    let e = noise.pair(0.2);
+                    [(0.068 * (a + e[0])) as f32, (0.068 * e[1]) as f32]
+                };
+                let uv = (0..P).map(|_| v(if new { 0.0 } else { 0.5 })).collect();
+                f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(1.0), uv });
+                f.quality[n].cn_db = 10.0;
+                f.quality[n].flags = LineFlags(0);
+            }
+            for n in 0..f.lines {
+                w.step(&f, n, first, &k);
+                w.advance(false);
+            }
+            w.advance(true);
+            let colour = |j: usize| w.weight[j] / P as f32 * w.shown[j].re.iter().sum::<f32>().abs();
+            shown.push((0..w.weight.len()).map(colour).fold(0.0, f32::max));
+        }
+        println!("most colour shown: {:.2?}", &shown[36..]);
+        assert!(shown[39] > 0.4, "no colour before, so this tests nothing");
+        assert!(shown[40..].iter().all(|&c| c < 0.1), "{:?}", &shown[40..]);
     }
 
     /// On a strong signal the picture does not wait for the remembering.
