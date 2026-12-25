@@ -282,13 +282,13 @@ pub fn piecewise(points: &[(f64, f64)], t: f64) -> f64 {
             if t <= points[0].0 {
                 return points[0].1;
             }
-            for w in points.windows(2) {
-                if t <= w[1].0 {
-                    let span = (w[1].0 - w[0].0).max(1e-12);
-                    return w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / span;
-                }
+            // A measured curve can have thousands of points per second.
+            let i = points.partition_point(|p| p.0 < t);
+            if i == points.len() {
+                return points[i - 1].1;
             }
-            points[points.len() - 1].1
+            let (a, b) = (points[i - 1], points[i]);
+            a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0).max(1e-12)
         }
     }
 }
@@ -908,6 +908,13 @@ mod tests {
         };
         assert_eq!(c.offset_db(0.5), -5.0);
         assert_eq!(c.offset_db(3.0), -10.0);
+        // Many points, two at the same time: a step.
+        let points: Vec<(f64, f64)> = (0..1000).map(|i| ((i / 2) as f64, i as f64)).collect();
+        assert_eq!(piecewise(&points, -1.0), 0.0);
+        assert_eq!(piecewise(&points, 7.0), 14.0);
+        assert_eq!(piecewise(&points, 7.25), 15.25);
+        assert_eq!(piecewise(&points, 499.0), 998.0);
+        assert_eq!(piecewise(&points, 600.0), 999.0);
         assert!("flyout".parse::<Scenario>().is_ok());
         assert!(matches!("image:a.png".parse::<PictureConfig>(), Ok(PictureConfig::Image { .. })));
     }
