@@ -113,3 +113,25 @@ fn damage_never_blended_and_scene_cut_resets() {
     let ghost = psnr(&out.y, &cut.y, fb.width, r, 1.0);
     assert!(ghost > 60.0, "scene cut ghosting: {ghost}");
 }
+
+/// Once the colour is gone the remembered one ends at 0, not at numbers so
+/// small that the processor works on them many times slower.
+#[test]
+fn lost_colour_ends_at_zero() {
+    let mut d = Denoiser::new(STD, &DenoiseConfig::default());
+    let mut f = Frame::new(64, 32);
+    f.y.fill(0.4);
+    // Within the noise, so that the filter does not take its end for motion.
+    f.u.fill(0.001);
+    f.v.fill(-0.001);
+    d.process(&f);
+    f.u.fill(0.0);
+    f.v.fill(0.0);
+    let mut out = d.process(&f);
+    assert!(out.u.iter().any(|&u| u > 0.0), "nothing remembered");
+    for n in 0..500 {
+        out = d.process(&f);
+        assert!(!out.u.iter().chain(&out.v).any(|v| v.is_subnormal()), "field {n}");
+    }
+    assert!(out.u.iter().chain(&out.v).all(|&v| v == 0.0));
+}

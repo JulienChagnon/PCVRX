@@ -289,26 +289,10 @@ impl NoiseCov {
         }
         self.ha.extend_from_slice(a);
         self.hb.extend_from_slice(b);
-        const LANES: usize = 8;
         let t = NOISE_TAPS;
         let mut p = self.next;
         while p < self.ha.len() {
-            let (xa, xb) = (&self.ha[p + 1 - t..=p], &self.hb[p + 1 - t..=p]);
-            // LANES independent sums (one running sum is a chain of
-            // dependent adds and does not vectorise).
-            let mut acc = [[0f32; LANES]; 4];
-            for ((hc, ac), bc) in self.taps.chunks_exact(LANES).zip(xa.chunks_exact(LANES)).zip(xb.chunks_exact(LANES)) {
-                for l in 0..LANES {
-                    let (h, x, y) = (hc[l], ac[l], bc[l]);
-                    acc[0][l] += h.re * x.re - h.im * x.im;
-                    acc[1][l] += h.re * x.im + h.im * x.re;
-                    acc[2][l] += h.re * y.re - h.im * y.im;
-                    acc[3][l] += h.re * y.im + h.im * y.re;
-                }
-            }
-            let s = |r: &[f32; LANES]| r.iter().sum::<f32>();
-            let ya = Complex32::new(s(&acc[0]), s(&acc[1]));
-            let yb = Complex32::new(s(&acc[2]), s(&acc[3]));
+            let [ya, yb] = noise_pair(&self.taps, &self.ha[p + 1 - t..=p], &self.hb[p + 1 - t..=p]);
             let c = ya * yb.conj();
             self.s[0] += ya.norm_sqr() as f64;
             self.s[1] += yb.norm_sqr() as f64;
@@ -345,6 +329,84 @@ impl NoiseCov {
             (self.q[2].hypot(self.q[3]) / (self.q[0] * self.q[1]).sqrt()).min(1.0) as f32
         } else {
             0.0
+        }
+    }
+}
+
+/// Independent sums of the kernels below: one running sum is a chain of
+/// dependent adds and does not vectorise.
+const LANES: usize = 8;
+
+dispatch! {
+    /// The noise filter's output for the newest sample of `a` and of `b`.
+    fn noise_pair(taps: &[Complex32], a: &[Complex32], b: &[Complex32]) -> [Complex32; 2] {
+        let mut acc = [[0f32; LANES]; 4];
+        for ((h, a), b) in taps.chunks_exact(LANES).zip(a.chunks_exact(LANES)).zip(b.chunks_exact(LANES)) {
+            for l in 0..LANES {
+                let (h, x, y) = (h[l], a[l], b[l]);
+                acc[0][l] += h.re * x.re - h.im * x.im;
+                acc[1][l] += h.re * x.im + h.im * x.re;
+                acc[2][l] += h.re * y.re - h.im * y.im;
+                acc[3][l] += h.re * y.im + h.im * y.re;
+            }
+        }
+        let s = |r: &[f32; LANES]| r.iter().sum::<f32>();
+        [Complex32::new(s(&acc[0]), s(&acc[1])), Complex32::new(s(&acc[2]), s(&acc[3]))]
+    }
+}
+
+dispatch! {
+    /// y[j] = sum_q x[j + q] taps[TAPS - 1 - q].
+    fn interpolate(taps: &[f32; TAPS], x: &[Complex32], y: &mut [Complex32]) {
+        let n = y.len();
+        let x: [&[Complex32]; TAPS] = std::array::from_fn(|q| &x[q..q + n]);
+        for (j, y) in y.iter_mut().enumerate() {
+            let (mut re, mut im) = (0.0, 0.0);
+            for q in 0..TAPS {
+                let t = taps[TAPS - 1 - q];
+                re += x[q][j].re * t;
+                im += x[q][j].im * t;
+            }
+            *y = Complex32::new(re, im);
+        }
+    }
+}
+
+dispatch! {
+    /// Sums of |a|^2, |a|^4, |b|^2, |b|^4 and of a conj(b) (real, imaginary).
+    fn block_sums(a: &[Complex32], b: &[Complex32]) -> [[f32; LANES]; 6] {
+        let mut acc = [[0f32; LANES]; 6];
+        let mut add = |l: usize, x: Complex32, y: Complex32| {
+            let pa = x.re * x.re + x.im * x.im;
+            let pb = y.re * y.re + y.im * y.im;
+            acc[0][l] += pa;
+            acc[1][l] += pa * pa;
+            acc[2][l] += pb;
+            acc[3][l] += pb * pb;
+            acc[4][l] += x.re * y.re + x.im * y.im;
+            acc[5][l] += x.im * y.re - x.re * y.im;
+        };
+        let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+        let (ra, rb) = (ca.remainder(), cb.remainder());
+        for (a, b) in ca.zip(cb) {
+            for l in 0..LANES {
+                add(l, a[l], b[l]);
+            }
+        }
+        for (&x, &y) in ra.iter().zip(rb) {
+            add(0, x, y);
+        }
+        acc
+    }
+}
+
+dispatch! {
+    /// Weighted sum of the antennas, the weights moving in a straight line.
+    fn weigh(a: &[Complex32], b: &[Complex32], from: [Complex32; 2], step: [Complex32; 2], out: &mut [Complex32]) {
+        for (j, (o, (x, y))) in out.iter_mut().zip(a.iter().zip(b)).enumerate() {
+            let wa = from[0] + step[0] * j as f32;
+            let wb = from[1] + step[1] * j as f32;
+            *o = wa * x + wb * y;
         }
     }
 }
@@ -605,7 +667,6 @@ impl TwoPath {
     /// `LANES` independent accumulators for the same reason (one fused loop
     /// with running float totals does not vectorise).
     fn run_segment(&mut self, p0: usize, m: usize, out: &mut Vec<Complex32>) {
-        const LANES: usize = 8;
         let k = self.k;
         let fill = self.fill as f32;
         let wa0 = self.wa + self.wa_step * fill;
@@ -614,51 +675,18 @@ impl TwoPath {
         let a_run = &self.xa[p0 - k..p0 - k + m];
         let b0 = (p0 as isize - k as isize - self.skew_int) as usize;
 
-        // 1. B at A's instants: y[j] = sum_q xb[b0 + j - 4 + q] rt[q], with
-        // the taps reversed (rt[q] = taps[7 - q]).
+        // 1. B at A's instants.
         let yb = &mut self.yb;
-        yb.clear();
         if self.frac {
             yb.resize(m, Complex32::new(0.0, 0.0));
-            for q in 0..TAPS {
-                let tq = self.taps[TAPS - 1 - q];
-                let src = &self.xb[b0 - 4 + q..b0 - 4 + q + m];
-                for (y, s) in yb.iter_mut().zip(src) {
-                    y.re += s.re * tq;
-                    y.im += s.im * tq;
-                }
-            }
+            interpolate(&self.taps, &self.xb[b0 - 4..b0 - 4 + m + TAPS - 1], yb);
         } else {
+            yb.clear();
             yb.extend_from_slice(&self.xb[b0..b0 + m]);
         }
 
         // 2. The block's sums.
-        let mut acc = [[0f32; LANES]; 6];
-        let whole = m / LANES * LANES;
-        for (ca, cb) in a_run[..whole].chunks_exact(LANES).zip(yb[..whole].chunks_exact(LANES)) {
-            for l in 0..LANES {
-                let (x, y) = (ca[l], cb[l]);
-                let pa = x.re * x.re + x.im * x.im;
-                let pb = y.re * y.re + y.im * y.im;
-                acc[0][l] += pa;
-                acc[1][l] += pa * pa;
-                acc[2][l] += pb;
-                acc[3][l] += pb * pb;
-                // a conj(b)
-                acc[4][l] += x.re * y.re + x.im * y.im;
-                acc[5][l] += x.im * y.re - x.re * y.im;
-            }
-        }
-        for (x, y) in a_run[whole..].iter().zip(&yb[whole..]) {
-            let pa = x.norm_sqr();
-            let pb = y.norm_sqr();
-            acc[0][0] += pa;
-            acc[1][0] += pa * pa;
-            acc[2][0] += pb;
-            acc[3][0] += pb * pb;
-            acc[4][0] += x.re * y.re + x.im * y.im;
-            acc[5][0] += x.im * y.re - x.re * y.im;
-        }
+        let acc = block_sums(a_run, yb);
         let sum = |r: &[f32; LANES]| r.iter().map(|&v| v as f64).sum::<f64>();
         self.s2[0] += sum(&acc[0]);
         self.s4[0] += sum(&acc[1]);
@@ -673,12 +701,7 @@ impl TwoPath {
         // 3. Weighted sum, the weights moving in a straight line.
         let base = out.len();
         out.resize(base + m, Complex32::new(0.0, 0.0));
-        for (j, (o, (x, y))) in out[base..].iter_mut().zip(a_run.iter().zip(yb.iter())).enumerate() {
-            let jf = j as f32;
-            let wa = wa0 + das * jf;
-            let wb = wb0 + dbs * jf;
-            *o = wa * x + wb * y;
-        }
+        weigh(a_run, yb, [wa0, wb0], [das, dbs], &mut out[base..]);
     }
 
     /// One window of the skew search, ending the correlation at buffer

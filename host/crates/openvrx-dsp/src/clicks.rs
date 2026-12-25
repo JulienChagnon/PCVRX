@@ -26,25 +26,38 @@ use std::f32::consts::{PI, TAU};
 /// Samples per chunk of the vectorised candidate tests.
 const CHUNK: i64 = 64;
 
-/// True when some `i` in `i0..i1` has `|d[i] - d[i-1]| > pi` (or NaN).
-fn any_jump(d: &[f32], i0: usize, i1: usize) -> bool {
-    let (a, b) = (&d[i0 - 1..i1 - 1], &d[i0..i1]);
-    a.iter().zip(b).fold(false, |acc, (&p, &x)| {
-        let j = (x - p).abs();
-        acc | (j > PI) | j.is_nan()
-    })
+dispatch! {
+    /// True when some `i` in `i0..i1` has `|d[i] - d[i-1]| > pi` (or NaN).
+    fn any_jump(d: &[f32], i0: usize, i1: usize) -> bool {
+        let (a, b) = (&d[i0 - 1..i1 - 1], &d[i0..i1]);
+        a.iter().zip(b).fold(false, |acc, (&p, &x)| {
+            let j = (x - p).abs();
+            acc | (j > PI) | j.is_nan()
+        })
+    }
 }
 
-/// True when some `i` in `i0..i1` has a spike `|d[i] - (d[i-1] + d[i+1])/2|`
-/// of at least `thr` (or NaN).
-fn any_spike(d: &[f32], i0: usize, i1: usize, thr: f32) -> bool {
-    let (l, m, r) = (&d[i0 - 1..i1 - 1], &d[i0..i1], &d[i0 + 1..i1 + 1]);
-    let mut hit = false;
-    for k in 0..m.len() {
-        let e = (m[k] - 0.5 * (l[k] + r[k])).abs();
-        hit |= (e >= thr) | e.is_nan();
+dispatch! {
+    /// True when some `i` in `i0..i1` has a spike `|d[i] - (d[i-1] + d[i+1])/2|`
+    /// of at least `thr` (or NaN).
+    fn any_spike(d: &[f32], i0: usize, i1: usize, thr: f32) -> bool {
+        let (l, m, r) = (&d[i0 - 1..i1 - 1], &d[i0..i1], &d[i0 + 1..i1 + 1]);
+        let mut hit = false;
+        for k in 0..m.len() {
+            let e = (m[k] - 0.5 * (l[k] + r[k])).abs();
+            hit |= (e >= thr) | e.is_nan();
+        }
+        hit
     }
-    hit
+}
+
+dispatch! {
+    /// Marks the samples whose envelope is below `dip`.
+    fn mark_dips(env: &[f32], dip: f32, dmg: &mut [u8]) {
+        for (d, &e) in dmg.iter_mut().zip(env) {
+            *d = if e < dip { damage::NOISY } else { damage::NONE };
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,8 +130,8 @@ impl ClickRepair {
         self.d.extend_from_slice(d_in);
         self.env.extend_from_slice(env_in);
         let m0 = self.dmg.len();
-        self.dmg.extend(env_in.iter().map(|&e| if e < dip { damage::NOISY } else { damage::NONE }));
-        debug_assert_eq!(m0 + d_in.len(), self.dmg.len());
+        self.dmg.resize(m0 + d_in.len(), damage::NONE);
+        mark_dips(env_in, dip, &mut self.dmg[m0..]);
         let h = self.h as i64;
         let n_abs = self.b0 + self.d.len() as i64;
         if self.cfg.enabled {
