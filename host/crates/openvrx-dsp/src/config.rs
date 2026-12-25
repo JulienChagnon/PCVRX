@@ -375,6 +375,10 @@ pub struct SyncConfig {
     /// Higher values cost in lighter fades, where most readings are still
     /// good.
     pub level_cn_db: f32,
+    /// Least envelope C/N (dB) within the short stretch a black or sync tip
+    /// reading is taken from, on weak lines. An echo can wipe out the one
+    /// frequency of black while the rest of the line is fine.
+    pub reading_cn_db: f32,
     /// Search window around the prediction (us).
     pub window_us: f32,
     /// Smallest gate (us) for accepting a pulse as a timing measurement; the
@@ -480,6 +484,7 @@ impl Default for SyncConfig {
             period_noise: 0.0005,
             level_noise_ire: 0.15,
             level_cn_db: -4.0,
+            reading_cn_db: 0.0,
             window_us: 1.6,
             gate_min_us: 0.4,
             follow_edge_us: 1.5,

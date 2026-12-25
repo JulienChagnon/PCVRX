@@ -164,8 +164,14 @@ struct Slots {
     s1: PulseKind,
 }
 
+/// A level reading this much (dB) above `SyncConfig::reading_cn_db` is as good
+/// as the tracked noise level says, even where the line around it is lost.
+const READING_GOOD_DB: f32 = 5.0;
+
 /// Weight of a new line in the smoothed C/N.
 const CN_AVG_ALPHA: f32 = 0.25;
+/// The same for the slow average.
+const CN_SLOW_ALPHA: f32 = 0.01;
 
 /// The source's line period, averaged over thousands of good lines.
 #[derive(Copy, Clone, Debug, Default)]
@@ -318,6 +324,9 @@ pub struct Tbc {
     cn_low: f32,
     /// Smoothed C/N of the lines the tracked noise level comes from.
     noise_cn: f32,
+    /// C/N smoothed over about a hundred lines: what the signal is like
+    /// outside a short fade.
+    cn_slow: f32,
     long_p: LongPeriod,
     sway: Sway,
     /// Lines in a row good enough to learn it from.
@@ -676,6 +685,7 @@ impl Tbc {
             cn_avg: 0.0,
             cn_low: 0.0,
             noise_cn: 0.0,
+            cn_slow: 0.0,
             long_p: LongPeriod::default(),
             sway: Sway::default(),
             good_run: 0,
@@ -1472,6 +1482,7 @@ impl Tbc {
         // edges. The reading of one line scatters, hence also the average.
         let cn = self.line_cn(t_start, pred + self.us(5.0)).unwrap_or(-10.0);
         self.cn_avg += CN_AVG_ALPHA * (cn - self.cn_avg);
+        self.cn_slow += CN_SLOW_ALPHA * (cn - self.cn_slow);
         self.cn_low = self.cn_avg.min(cn);
         let timed = !self.has_mag || self.cn_low >= self.cfg.timing_cn_db;
         // The first lines of a fade are noisier than the tracked noise level
@@ -2008,7 +2019,30 @@ impl Tbc {
         // them a fade dragged the black level up and the picture went black. The C/N reading of a single
         // line scatters by several dB there, so that alone lets far weaker lines through.
         let weak = self.has_mag && self.cn_low < self.cfg.level_cn_db;
-        if !weak && matches!(kind_lv, PulseKind::H | PulseKind::Eq) {
+        // How far a reading over [a, b) can be trusted: a factor on its noise, None to leave it out. An
+        // echo can wipe out a narrow band only, and each brightness is a frequency of its own. The porch
+        // then reads far too bright on a line whose tip and picture are fine, or the other way round, and
+        // the line's C/N does not show it. The carrier within the reading itself does.
+        let trust = |a: f64, b: f64| {
+            if !faint {
+                return (!weak).then_some(1.0);
+            }
+            let cn = self.line_cn(a, b).unwrap_or(-10.0);
+            let sure = self.cfg.reading_cn_db + READING_GOOD_DB;
+            // On a signal that is always this weak, the noise level knows already.
+            let good = sure.min(self.cn_slow);
+            let least = if weak { sure } else { good - READING_GOOD_DB };
+            (cn >= least).then(|| 10f64.powf((good - cn).max(0.0) as f64 / 10.0))
+        };
+        let blank_trust =
+            trust(t0 + bw0, t0 + bw1).filter(|_| matches!(kind_lv, PulseKind::H | PulseKind::Eq));
+        // The tip keeps the pulse's own class: a pulse that looked like Eq on a picture line was likely
+        // cut short or hit by a click at its tip, so its tip reading would pull the depth in.
+        let tip_us = if kind0_lv == PulseKind::Broad { par.broad_pulse_us } else { par.hsync_us };
+        let (tw0, tw1) = (self.us(0.2 * tip_us), self.us(0.8 * tip_us));
+        let tip_trust =
+            trust(t0 + tw0, t0 + tw1).filter(|_| matches!(kind0_lv, PulseKind::H | PulseKind::Broad));
+        if let Some(k) = blank_trust {
             if let Some((m, var, n)) = self.mean_range(t0 + bw0, t0 + bw1) {
                 // An H window holds the burst: its spread is not noise.
                 let var = if kind_lv == PulseKind::H {
@@ -2016,7 +2050,7 @@ impl Tbc {
                 } else {
                     var
                 };
-                let r = (self.lv.noise.powi(2)).max(var) / neff(n);
+                let r = k * (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
                 let before = self.lv.blank.x;
                 if self.lv.blank.update(m, r, q_b, gate) {
@@ -2028,12 +2062,9 @@ impl Tbc {
                 }
             }
         }
-        // The tip keeps the pulse's own class: a pulse that looked like Eq on a picture line was likely
-        // cut short or hit by a click at its tip, so its tip reading would pull the depth in.
-        if !weak && matches!(kind0_lv, PulseKind::H | PulseKind::Broad) {
-            let w = if kind0_lv == PulseKind::H { par.hsync_us } else { par.broad_pulse_us };
-            if let Some((m, var, n)) = self.mean_range(t0 + self.us(0.2 * w), t0 + self.us(0.8 * w)) {
-                let r = (self.lv.noise.powi(2)).max(var) / neff(n);
+        if let Some(k) = tip_trust {
+            if let Some((m, var, n)) = self.mean_range(t0 + tw0, t0 + tw1) {
+                let r = k * (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
                 if self.lv.tip.update(m, r, 0.25 * q_b, gate) {
                     noise_meas.push(var);
