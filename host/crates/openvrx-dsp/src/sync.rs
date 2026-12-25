@@ -2136,8 +2136,12 @@ impl Tbc {
         }
         self.good_run = if relock || self.cn_avg < Sway::LEAST_CN_DB { 0 } else { self.good_run.saturating_add(1) };
         if self.good_run > Sway::SETTLE {
-            self.sway_blank.learn(field_line, self.lv.blank.x - blank_was);
-            self.sway_tip.learn(field_line, self.lv.tip.x - tip_was);
+            // Not from the line that only the longer field has: the moves end at zero over the lines
+            // learned, and one more in every second field adds up as long as nothing is read.
+            if field_line < par.lines_per_field[0].min(par.lines_per_field[1]) as usize {
+                self.sway_blank.learn(field_line, self.lv.blank.x - blank_was);
+                self.sway_tip.learn(field_line, self.lv.tip.x - tip_was);
+            }
             if let Some(d) = blank_left.filter(|_| !faint) {
                 self.sway_blank.learn_behind(field_line, d);
             }
