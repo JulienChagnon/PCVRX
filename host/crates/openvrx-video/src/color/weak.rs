@@ -697,9 +697,11 @@ impl Weak {
         let share = update(&x, gain, nv, cut, far, &mut self.mean[j], &mut self.var[j]);
         self.changed += (share - self.changed) / 12.0;
         // At the weakest, leftover noise is wide enough to look like
-        // blotches of colour: ask for more than the noise power there. (With
-        // still more of it grey walls get calmer, but pale colours go too.)
-        let doubt = 3.0 - smoothstep(-1.0, 4.0, self.cn);
+        // blotches of colour: ask for more than the noise power there. Also
+        // where the bursts show little noise, as all do on the air: echoes add
+        // some to the picture that the bursts know nothing of. (Asking for
+        // still more makes grey walls calmer, but pale colours go too.)
+        let doubt = (self.reference.quiet() as f32).powf(-0.5) + 1.5 * (1.0 - smoothstep(-1.0, 4.0, self.cn));
         shrink(&self.mean[j], &self.var[j], doubt, &mut self.shown[j]);
     }
 
@@ -1258,7 +1260,11 @@ mod tests {
         let k = Kernel::new(p, &Default::default());
         let first = p.first_active_field_line(FieldParity::First);
         let mut seen = Vec::new();
-        for (db, most, least) in [(6.0, 0.003, 0.09), (-3.0, 0.0018, 0.025)] {
+        // Noise in the bursts and in the picture, against what the C/N says:
+        // on the air the bursts show less of it. The last one is a cable.
+        for (db, burst, picture, most, least) in
+            [(6.0, 0.3, 0.45, 0.007, 0.14), (-3.0, 0.3, 0.45, 0.0018, 0.05), (6.0, 1.0, 1.0, 0.01, 0.145)]
+        {
             let (mut noise, mut w) = (Noise(17), Weak::new());
             let (mut wall, mut pale, mut rows) = (0.0f64, 0.0f64, 0.0f64);
             for s in 0..120 {
@@ -1271,7 +1277,8 @@ mod tests {
                     let keep = left(10f64.powf(0.1 * db));
                     // The filter before leaves noise that is alike over about
                     // four points: that is what makes blotches.
-                    let e: Vec<[f64; 2]> = (0..P + 4).map(|_| noise.pair(0.5 * 10f64.powf(-0.1 * db))).collect();
+                    let power = |i: usize| 0.5 * 10f64.powf(-0.1 * db) * if i < P { picture } else { burst };
+                    let e: Vec<[f64; 2]> = (0..P + 4).map(|i| noise.pair(power(i))).collect();
                     let v = |i: usize, a: f64| {
                         let sum = |c: usize| e[i..i + 4].iter().map(|e| e[c]).sum::<f64>();
                         [(0.068 * (a * keep + sum(0))) as f32, (0.068 * sum(1)) as f32]
