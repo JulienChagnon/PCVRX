@@ -376,11 +376,12 @@ fn relevels_when_the_slicer_sees_no_pulses_at_good_cn() {
 
 /// Largest error of black (IRE, mean of the porch behind the burst) in the
 /// first 20 lines after each of six 8 ms fades down to `cn`.
-fn black_after_fades(cn: f64, level_cn_db: f32) -> f32 {
+fn black_after_fades(cn: f64, level_cn_db: f32, reading_cn_db: f32) -> f32 {
     let spec = SigSpec { cn_db: Some(25.0), rms_adc: 60.0, ..SigSpec::default() };
     let mut cfg = cfg_for(&spec);
     cfg.sync.level_noise_ire = 0.5;
     cfg.sync.level_cn_db = level_cn_db;
+    cfg.sync.reading_cn_db = reading_cn_db;
     let mut r = run(spec.clone(), cfg, secs(&spec, 0.1), 4096);
     let mut worst = 0f32;
     for _ in 0..6 {
@@ -404,10 +405,181 @@ fn black_after_fades(cn: f64, level_cn_db: f32) -> f32 {
 fn a_deep_fade_does_not_move_black() {
     // Not deeper: there the lock is lost and the levels are measured anew.
     let cn = -6.0;
-    let (old, new) = (black_after_fades(cn, -100.0), black_after_fades(cn, SyncConfig::default().level_cn_db));
+    let d = SyncConfig::default();
+    let old = black_after_fades(cn, -100.0, -100.0);
+    let new = black_after_fades(cn, d.level_cn_db, d.reading_cn_db);
     println!("C/N {cn}: black off by up to {old:.1} IRE after a fade, {new:.1} now");
     assert!(old > 15.0, "the fade no longer moves black ({old:.1} IRE), so this tests nothing");
     assert!(new < 0.35 * old, "black off by {new:.1} IRE, {old:.1} without the limit");
+}
+
+/// Black error (IRE, worst line of the first 20 picture lines) after fades
+/// over the vertical blanking, from a camera whose black falls by `swing`
+/// IRE in the course of each field and jumps back between them.
+fn black_after_hidden_blanking(swing: f64) -> f32 {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
+    let (len, mut fed, mut back) = (r.gen.line_samples(), 0.0, Vec::new());
+    for k in 0..24 * 525 {
+        // Lines from the first vertical blanking of the signal on.
+        let at = (k % 525) as f64 % 262.5;
+        let black = swing * if at < 20.0 { at / 20.0 - 0.5 } else { 0.5 - (at - 20.0) / 242.5 };
+        r.gen.set_modulation(1.0, -1.0e6 + black * 6.7e6 / 140.0);
+        let hidden = k > 8 * 525 && k % 1050 < 525 && !(24.0..255.0).contains(&at);
+        r.gen.set_cn(Some(if hidden { -12.0 } else { 20.0 }));
+        if k > 8 * 525 && k % 1050 < 525 && at as usize == 24 {
+            back.push(k as f64 * len);
+        }
+        let n = ((k + 1) as f64 * len - fed) as usize & !1;
+        fed += n as f64;
+        feed(&mut r, n, n);
+    }
+    let near = |l: &&LineRecord| back.iter().any(|b| l.src_position > b + 3.0 * len && l.src_position < b + 23.0 * len);
+    let after: Vec<f32> = r
+        .lines
+        .iter()
+        .filter(near)
+        .map(|l| (l.samples[108..118].iter().sum::<f32>() / 10.0).abs())
+        .collect();
+    assert!(after.len() > 200, "{} lines", after.len());
+    after.into_iter().fold(0.0, f32::max)
+}
+
+/// Black that moves the same way in every field is followed through a fade
+/// that hides the lines on which it moves: the top of the next field was too
+/// bright or too dark.
+#[test]
+fn black_keeps_moving_in_a_fade() {
+    let still = std::thread::spawn(|| black_after_hidden_blanking(0.0));
+    let (moving, still) = (black_after_hidden_blanking(24.0), still.join().unwrap());
+    println!("black off by up to {still:.1} IRE after a fade, {moving:.1} when it swings by 24 IRE");
+    assert!(moving < still + 5.0, "black off by {moving:.1} IRE, {still:.1} on a still level");
+}
+
+/// Black of the picture does not depend on the signal's strength: the level
+/// stays behind a moving black, and has to stay as far behind on weak lines,
+/// or the picture flickers whenever the signal turns weak.
+#[test]
+fn a_weak_field_is_as_bright_as_a_strong_one() {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
+    let (len, mut fed) = (r.gen.line_samples(), 0.0);
+    let weak = |k: usize| k > 8 * 525 && k % 1050 < 525;
+    for k in 0..32 * 525 {
+        let at = (k % 525) as f64 % 262.5;
+        let black = 24.0 * if at < 40.0 { at / 40.0 - 0.5 } else { 0.5 - (at - 40.0) / 222.5 };
+        r.gen.set_modulation(1.0, -1.0e6 + black * 6.7e6 / 140.0);
+        r.gen.set_cn(Some(if weak(k) { 4.0 } else { 10.0 }));
+        let n = ((k + 1) as f64 * len - fed) as usize & !1;
+        fed += n as f64;
+        feed(&mut r, n, n);
+    }
+    // Mean porch of each stretch of 21 lines, strong and weak.
+    let mut sums = vec![[(0f32, 0f32); 2]; 26];
+    for l in r.lines.iter().filter(|l| !l.quality.flags.contains(LineFlags::VBI)) {
+        let k = (l.src_position / len) as usize;
+        // Whole frames only, without the lines on which the strength changes.
+        if k < 10 * 525 || !(30..495).contains(&(k % 525)) {
+            continue;
+        }
+        let s = &mut sums[k % 525 / 21][usize::from(weak(k))];
+        s.0 += l.samples[108..118].iter().sum::<f32>() / 10.0;
+        s.1 += 1.0;
+    }
+    let worst = sums
+        .iter()
+        .filter(|s| s[0].1 > 50.0 && s[1].1 > 50.0)
+        .map(|s| (s[1].0 / s[1].1 - s[0].0 / s[0].1).abs())
+        .fold(0.0, f32::max);
+    println!("black of weak fields differs by up to {worst:.2} IRE");
+    assert!(worst > 0.0 && worst < 0.7, "black of weak fields differs by {worst:.2} IRE");
+}
+
+/// Largest error of black (IRE, seven lines averaged) on lines whose back
+/// porch alone is noise.
+fn black_without_the_porch(reading_cn_db: f32) -> f32 {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.level_noise_ire = 0.5;
+    cfg.sync.reading_cn_db = reading_cn_db;
+    let mut r = Run { lines: Vec::new(), gen: SigGen::new(spec.clone()), dsp: RxDsp::new(0, cfg) };
+    let (len, us) =(r.gen.line_samples(), r.gen.sample_rate() * 1e-6);
+    // Samples from the start of the signal to the first line start.
+    let first = len - spec.start_us * us + r.gen.channel_delay();
+    let (mut fed, mut lost) = (0.0, Vec::new());
+    for k in 0..6 * 525 {
+        let at = (k as f64 % 262.5) as usize;
+        let hit = k > 2 * 525 && (100..130).contains(&at);
+        if hit {
+            lost.push(first + k as f64 * len);
+        }
+        let cn = if k > 2 * 525 { 4.0 } else { 20.0 };
+        for (to, c) in [(4.9, cn), (8.6, if hit { -10.0 } else { cn }), (len / us, cn)] {
+            let n = (first + k as f64 * len + to * us - fed) as usize & !1;
+            fed += n as f64;
+            r.gen.set_cn(Some(c));
+            feed(&mut r, n, n);
+        }
+    }
+    let near = |l: &&LineRecord| lost.iter().any(|t| (l.src_position - t).abs() < 0.3 * len);
+    // After the picture, where black is not hit, over seven lines.
+    let porch: Vec<f32> = r.lines.iter().filter(near).map(|l| l.samples[890..904].iter().sum::<f32>() / 14.0).collect();
+    assert!(porch.len() > 200, "{} lines", porch.len());
+    porch.windows(7).map(|w| (w.iter().sum::<f32>() / 7.0).abs()).fold(0.0, f32::max)
+}
+
+/// An echo can wipe out the frequency of black alone: the back porch is noise
+/// on lines whose tip and picture are fine. Black followed those readings and
+/// the picture had a dark band.
+#[test]
+fn a_porch_lost_to_an_echo_does_not_move_black() {
+    let (old, new) = (black_without_the_porch(-100.0), black_without_the_porch(SyncConfig::default().reading_cn_db));
+    println!("black off by up to {old:.1} IRE where the porch is lost, {new:.1} now");
+    assert!(old > 15.0, "the lost porch no longer moves black ({old:.1} IRE), so this tests nothing");
+    assert!(new < 4.0, "black off by {new:.1} IRE");
+}
+
+/// Largest error of a line's start (us, about the mean) from the first of
+/// six 30 ms fades down to `cn` on.
+fn lines_in_fades(cn: f64, timing_cn_db: f32, period_cn_db: f32) -> f64 {
+    let spec = SigSpec { cn_db: Some(20.0), rms_adc: 60.0, tx_ppm: 12.0, ..SigSpec::default() };
+    let mut cfg = cfg_for(&spec);
+    cfg.sync.timing_cn_db = timing_cn_db;
+    cfg.sync.period_cn_db = period_cn_db;
+    let mut r = run(spec.clone(), cfg, secs(&spec, 0.2), 4096);
+    let from = r.lines.len();
+    for _ in 0..6 {
+        r.gen.set_cn(Some(cn));
+        feed(&mut r, secs(&spec, 0.03), 4096);
+        r.gen.set_cn(Some(20.0));
+        feed(&mut r, secs(&spec, 0.02), 4096);
+    }
+    let us = 1e6 / r.gen.sample_rate();
+    let errs: Vec<f64> = r.lines[from..].iter().map(|l| (l.src_position - nearest(&r, l).h0) * us).collect();
+    let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+    errs.iter().fold(0.0, |a, e| a.max((e - mean).abs()))
+}
+
+/// Noise in a deep fade must not pass for sync pulses: bands of lines ran
+/// sideways and jumped back when the signal returned.
+#[test]
+fn a_deep_fade_does_not_move_the_lines() {
+    let d = SyncConfig::default();
+    let off = |cn: f64, t: f32, p: f32| std::thread::spawn(move || lines_in_fades(cn, t, p));
+    let old = off(-7.0, -100.0, -100.0);
+    let new = [-7.0, -5.0, -3.0].map(|cn| (cn, off(cn, d.timing_cn_db, d.period_cn_db)));
+    let old = old.join().unwrap();
+    println!("lines off by up to {old:.3} us in and after fades to -7 dB without the limits");
+    assert!(old > 0.5, "the fade no longer moves lines, so this tests nothing");
+    for (cn, new) in new {
+        let new = new.join().unwrap();
+        println!("C/N {cn}: {new:.3} us with them");
+        assert!(new < 0.12, "C/N {cn}: a line is off by {new:.3} us");
+    }
 }
 
 /// Line-start error against the camera's true line start, over every
