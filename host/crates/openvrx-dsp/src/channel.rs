@@ -368,10 +368,8 @@ pub struct Follow {
     xr: Vec<f32>,
     xi: Vec<f32>,
     w_hist: Vec<f32>,
-    prev_in: (f32, f32),
     prev_out: (f32, f32),
     phase: f32,
-    d1: Vec<f32>,
     w: Vec<f32>,
     /// Cosine and sine of the last block's mixing angles.
     cos: Vec<f32>,
@@ -403,10 +401,8 @@ impl Follow {
             xr: Vec::new(),
             xi: Vec::new(),
             w_hist: Vec::new(),
-            prev_in: (0.0, 0.0),
             prev_out: (0.0, 0.0),
             phase: 0.0,
-            d1: Vec::new(),
             w: Vec::new(),
             cos: Vec::new(),
             sin: Vec::new(),
@@ -443,7 +439,6 @@ impl Follow {
         self.xr = vec![0.0; self.est.delay()];
         self.xi = vec![0.0; self.est.delay()];
         self.w_hist = vec![0.0; self.fi.delay()];
-        self.prev_in = (0.0, 0.0);
         self.prev_out = (0.0, 0.0);
         self.phase = 0.0;
     }
@@ -473,8 +468,9 @@ impl Follow {
 
     /// `re`, `im`: in, the channel FIR's output; out, the followed signal at
     /// 0 Hz, whose envelope the click repair judges. `d`: rad per sample in
-    /// the input's frame. `legal`: range the first frequency is held to
-    /// before it is smoothed, so a slip pulls the estimate less.
+    /// the input's frame: in, of the input as it is; out, of the followed
+    /// signal. `legal`: range the first frequency is held to before it is
+    /// smoothed, so a slip pulls the estimate less.
     ///
     /// Works through the block in pieces, so that all it touches stays in the
     /// first-level cache.
@@ -495,14 +491,11 @@ impl Follow {
 
     fn piece(&mut self, re: &mut [f32], im: &mut [f32], legal: Option<(f32, f32)>, (cos, sin): (&mut [f32], &mut [f32]), d: &mut [f32]) {
         let n = re.len();
-        self.d1.resize(n, 0.0);
         self.w.resize(n, 0.0);
-        crate::vmath::polar(re, im, self.prev_in, &mut self.d1);
-        self.prev_in = (re[n - 1], im[n - 1]);
         if let Some((a, b)) = legal {
-            hold(&mut self.d1, a, b);
+            hold(d, a, b);
         }
-        self.est.process(&self.d1, &mut self.w);
+        self.est.process(d, &mut self.w);
         self.xr.extend_from_slice(re);
         self.xi.extend_from_slice(im);
         self.phase = mix_down(&self.xr[..n], &self.xi[..n], &self.w, self.phase, re, im, cos, sin);
@@ -626,7 +619,10 @@ mod tests {
             }
             eprintln!("{name:16} {best:.2} ms");
         };
-        time("follow, all", &mut |re, im, d| f.process(re, im, Some((-1.0, 1.0)), d));
+        time("follow, all", &mut |re, im, d| {
+            crate::vmath::polar(re, im, (1.0, 0.0), d);
+            f.process(re, im, Some((-1.0, 1.0)), d);
+        });
         time("copy only", &mut |_, _, _| ());
         let h = design_lowpass(127, 0.01, kaiser_beta(30.0));
         let (mut full, mut slow) = (SymFir::new(h.clone()), SlowFir::new(h));
@@ -691,6 +687,7 @@ mod tests {
             let mut f = Follow::new(&follow_cfg(), 40e6).unwrap();
             f.adapt(cn);
             let mut d = vec![0.0; w.len()];
+            crate::vmath::polar(&re, &im, (0.0, 0.0), &mut d);
             let (mut p, mut j) = (0, 0);
             while p < w.len() {
                 let e = (p + blocks[j % blocks.len()]).min(w.len());
@@ -734,6 +731,7 @@ mod tests {
         let mut wide = ChannelFilter::new(&follow_cfg(), 40e6);
         wide.adapt(-2.0);
         wide.process(&mut re, &mut im);
+        crate::vmath::polar(&re, &im, (0.0, 0.0), &mut d);
         Follow::new(&follow_cfg(), 40e6).unwrap().process(&mut re, &mut im, Some((-2.2e6 * k, 2.3e6 * k)), &mut d);
         let after = slips(&d);
         eprintln!("slips in 10 ms of white: fixed 2 MHz {before:.0}, following {after:.0}");

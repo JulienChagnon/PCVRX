@@ -238,7 +238,8 @@ struct Ask {
     /// The channel filter's output, when the follower demodulates it.
     re: Vec<f32>,
     im: Vec<f32>,
-    /// Otherwise the demodulated block (rad per sample) and its |z|^2.
+    /// `d` is the demodulated block (rad per sample) and `envd` its |z|^2.
+    /// Otherwise `d` is what the follower starts from.
     demodulated: bool,
     d: Vec<f32>,
     envd: Vec<f32>,
@@ -1401,8 +1402,8 @@ impl RxDsp {
         };
         let shift_now = self.nco.shift_hz();
         mid.ask.demodulated = lut || !self.apart;
+        mid.ask.d.resize(n, 0.0);
         if mid.ask.demodulated {
-            mid.ask.d.resize(n, 0.0);
             mid.ask.envd.resize(n, 0.0);
         }
         if lut {
@@ -1421,13 +1422,14 @@ impl RxDsp {
             self.chan.process(re, im);
             if mid.ask.demodulated {
                 power(re, im, &mut mid.ask.envd);
-                lap(&mut self.stage_ns, 1);
-                self.demod.process(re, im, chs, &mut mid.ask.d);
             } else {
                 mid.ask.re.extend_from_slice(re);
                 mid.ask.im.extend_from_slice(im);
-                lap(&mut self.stage_ns, 1);
             }
+            lap(&mut self.stage_ns, 1);
+            // With a follower this is its first look at the frequency, done
+            // here because the front half has the time.
+            self.demod.process(re, im, chs, &mut mid.ask.d);
         }
         lap(&mut self.stage_ns, 2);
         let d_ck = (self.d_pre + self.d_clicks) as i64;
