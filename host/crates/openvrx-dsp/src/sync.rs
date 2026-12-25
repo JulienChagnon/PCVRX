@@ -303,24 +303,33 @@ dispatch! {
     }
 }
 
-/// First index with `s[k] < t` (`below`) or `s[k] > t`, scanning in
-/// vectorisable chunks.
-fn first_cross(s: &[f32], t: f32, below: bool) -> Option<usize> {
-    const C: usize = 32;
-    let mut base = 0;
-    for c in s.chunks(C) {
-        let hit = if below {
-            c.iter().fold(false, |a, &v| a | (v < t))
-        } else {
-            c.iter().fold(false, |a, &v| a | (v > t))
-        };
-        if hit {
-            let o = if below { c.iter().position(|&v| v < t) } else { c.iter().position(|&v| v > t) };
-            return o.map(|o| base + o);
+dispatch! {
+    /// First index with `s[k] < t` (`below`) or `s[k] > t`, scanning in
+    /// vectorisable chunks.
+    fn first_cross(s: &[f32], t: f32, below: bool) -> Option<usize> {
+        const C: usize = 32;
+        let mut base = 0;
+        for c in s.chunks(C) {
+            let hit = if below {
+                c.iter().fold(false, |a, &v| a | (v < t))
+            } else {
+                c.iter().fold(false, |a, &v| a | (v > t))
+            };
+            if hit {
+                let o = if below { c.iter().position(|&v| v < t) } else { c.iter().position(|&v| v > t) };
+                return o.map(|o| base + o);
+            }
+            base += c.len();
         }
-        base += c.len();
+        None
     }
-    None
+}
+
+dispatch! {
+    /// How many samples are below `t`.
+    fn count_below(x: &[f32], t: f32) -> u32 {
+        x.iter().map(|&v| (v < t) as u32).sum()
+    }
 }
 
 /// Damage at grid positions `t0 + k * step` (local indices): the worse of
@@ -1609,7 +1618,7 @@ impl Tbc {
             return;
         }
         let x = &self.s[lo as usize..hi as usize];
-        let below = x.iter().filter(|&&v| v < self.thr).count() as f32 / x.len() as f32;
+        let below = count_below(x, self.thr) as f32 / x.len() as f32;
         let i = (fl as usize - 1) % lpf;
         let w = if self.vprof_frames == 0 { 1.0 } else { VPROF_ALPHA };
         self.vprof[i] += w * (below - self.vprof[i]);
@@ -1965,7 +1974,7 @@ impl Tbc {
         } else {
             let (acc, fade_hit) = self.grade_segments(&mut dmg, lo, hi, t0 - base, step);
             let clipped = self.clip[lo..hi].iter().fold(0u8, |a, &c| a | c) != 0;
-            let silent = !self.env[lo..hi].iter().fold(false, |a, &e| a | (e != 0.0));
+            let silent = self.env[lo..hi].iter().all(|&e| e == 0.0);
             (acc, clipped, silent, fade_hit)
         };
         let ratio = acc.ratio();
