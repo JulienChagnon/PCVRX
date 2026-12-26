@@ -21,6 +21,7 @@
 //! - [`denoise`]: past-only motion-gated recursive filter (optionally
 //!   motion compensated) and a light spatial filter.
 //! - [`unsure`]: the look of the patches a filter plugin is not sure about.
+//! - [`faint`]: faint colour after a filter plugin, in weak signal.
 //! - [`pipeline`]: the composed, configurable, streaming pipeline.
 //! - [`encoder`], [`testgen`], [`metrics`]: composite encoder, test
 //!   pictures and quality measures for tests and tools.
@@ -35,6 +36,7 @@ pub mod deinterlace;
 pub mod denoise;
 pub mod dots;
 pub mod encoder;
+pub mod faint;
 pub mod metrics;
 pub mod motion;
 pub mod pipeline;

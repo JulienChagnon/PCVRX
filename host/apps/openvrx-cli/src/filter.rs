@@ -10,6 +10,7 @@
 use crate::{opt, opt_num};
 use openvrx_core::Frame;
 use openvrx_filter::{Feed, FieldBuffers, Library, Plugin, PluginInfo, Timing, DEFAULT_DEADLINE_MS};
+use openvrx_video::faint::FaintColour;
 use openvrx_video::unsure::show_unsure;
 use openvrx_video::DensePatches;
 use std::path::Path;
@@ -30,6 +31,7 @@ pub struct CliFilter {
     steady: Option<bool>,
     /// What the patches the plugin is not sure about look like.
     look: DensePatches,
+    faint: FaintColour,
 }
 
 impl CliFilter {
@@ -66,6 +68,7 @@ impl CliFilter {
             over: 0,
             steady: None,
             look,
+            faint: FaintColour::default(),
         }))
     }
 
@@ -90,6 +93,7 @@ impl CliFilter {
         match r {
             Ok(true) => {
                 self.buf.take_output(frame, &mut self.out);
+                self.faint.soften(&mut self.out, frame);
                 show_unsure(&mut self.out, frame, &self.buf.conf, self.look);
                 self.written += 1;
                 Ok(&self.out)

@@ -25,7 +25,9 @@
 //!    also when the reference itself is lost.
 //!
 //! What is left is scaled down where it is not above its own noise, so grey
-//! areas stay grey.
+//! areas stay grey. Not down to nothing: a pale colour that single points
+//! cannot show still stands out in a wide average, and without it a tinted
+//! wall came out as patches of colour on grey.
 
 use super::Kernel;
 use crate::util::{smoothstep, wrap_pi};
@@ -112,6 +114,20 @@ const TRUST: (f32, f32) = (7.0, 10.0);
 /// Lines (about) for which the last trusted colour may stay without a
 /// reference. It has faded long before.
 const HOLD_LINES: f32 = 5000.0;
+/// Cells of the wide average: rows and points in one, and cells in a row.
+const TALL: usize = 16;
+const ACROSS: usize = 8;
+const CELLS: usize = P / ACROSS;
+/// Colour (burst = 1) from which a point hardly counts as pale.
+const PALE: f32 = 0.25;
+/// Points a full cell and its neighbours have (weighted), how many readings
+/// of their own those are worth (they are smoothed already), and the least
+/// error (burst = 1) of the average: echoes shift the colour of whole areas.
+const FULL: f32 = (16 * TALL * ACROSS) as f32;
+const OWN: f32 = 6.0;
+const SHIFT: f32 = 0.02;
+/// Variance of the points from which that average fades, and is gone.
+const STALE: (f32, f32) = (0.05, 0.2);
 
 /// Share of the colour the receiver still delivers at a C/N ratio: the
 /// carrier it is read against drowns in noise as well. (Measured on flights;
@@ -413,6 +429,7 @@ pub(crate) struct Weak {
     turned: Vec<[f32; 4]>,
     /// Fields in the average.
     age: Vec<f32>,
+    pale: Pale,
     /// Lines with a reference to read their colour by.
     known: Vec<bool>,
     /// Brightness (IRE) of blocks of each line, now and when the line last
@@ -471,6 +488,7 @@ impl Weak {
             changed: 0.0,
             turned: Vec::new(),
             age: Vec::new(),
+            pale: Pale::default(),
             known: Vec::new(),
             luma: Vec::new(),
             luma_before: Vec::new(),
@@ -520,6 +538,7 @@ impl Weak {
         self.ratio.fill(0.0);
         self.weight.fill(0.0);
         self.known.fill(false);
+        self.pale.finish(lines);
         self.turned.clear();
         self.turned.resize(lines, [0.0; 4]);
         self.done = 0;
@@ -748,7 +767,11 @@ impl Weak {
         // some to the picture that the bursts know nothing of. (Asking for
         // still more makes grey walls calmer, but pale colours go too.)
         let doubt = (self.reference.quiet() as f32).powf(-0.5) + 1.5 * (1.0 - smoothstep(-1.0, 4.0, self.cn));
-        shrink(&self.mean[j], &self.var[j], doubt, &mut self.shown[j]);
+        gather(&self.mean[j], &self.var[j], &mut self.pale.sum[j / TALL]);
+        // (Not in a new picture: the wide average is still of the last one.)
+        let mut wide = EMPTY;
+        self.pale.around(j, (self.age[j] / 3.0).min(1.0), &mut wide);
+        shrink(&self.mean[j], &self.var[j], doubt, &wide, &mut self.shown[j]);
     }
 
     /// Frame rows of the field that need no more input (`off` as in `apply`).
@@ -805,6 +828,69 @@ impl Weak {
                     q.types &= !dtype::COLOR;
                 }
             }
+        }
+    }
+}
+
+/// The pale colours of the picture, averaged over wide areas. A field is
+/// shown with the average of the one before: its own is not complete until
+/// its last row.
+#[derive(Default)]
+struct Pale {
+    /// Of this field so far, per cell: colour (re, im), weight, and noise,
+    /// all times the weight.
+    sum: Vec<[[f32; 4]; CELLS]>,
+    /// Colour around the middle of each cell in the last field.
+    wide: Vec<[[f32; 2]; CELLS]>,
+}
+
+impl Pale {
+    /// Ends the last field and begins one of `lines` rows.
+    fn finish(&mut self, lines: usize) {
+        let rows = lines.div_ceil(TALL);
+        self.sum.resize(rows, [[0.0; 4]; CELLS]);
+        self.wide.resize(rows, [[0.0; 2]; CELLS]);
+        for (r, wide) in self.wide.iter_mut().enumerate() {
+            for (c, wide) in wide.iter_mut().enumerate() {
+                let mut s = [0.0f32; 4];
+                for (a, row) in self.sum.iter().enumerate().take(r + 2).skip(r.saturating_sub(1)) {
+                    for (b, cell) in row.iter().enumerate().take(c + 2).skip(c.saturating_sub(1)) {
+                        let w = if a == r { 2.0 } else { 1.0 } * if b == c { 2.0 } else { 1.0 };
+                        for (s, v) in s.iter_mut().zip(cell) {
+                            *s += w * v;
+                        }
+                    }
+                }
+                *wide = [0.0; 2];
+                // Among strong colours, or where nothing came, there is none.
+                if s[2] > 0.25 * FULL {
+                    let (re, im) = (s[0] / s[2], s[1] / s[2]);
+                    let noise = s[3] / s[2] * FULL / (OWN * s[2]) + SHIFT * SHIFT;
+                    // Not read for some fields: that is wrong everywhere alike,
+                    // so the average knows it no better than a point does.
+                    let fresh = 1.0 - smoothstep(STALE.0, STALE.1, s[3] / s[2]);
+                    let g = fresh * (1.0 - noise / (re * re + im * im + 1e-9)).max(0.0);
+                    *wide = [g * re, g * im];
+                }
+            }
+        }
+        self.sum.fill([[0.0; 4]; CELLS]);
+    }
+
+    /// The colour around the points of row `j`, `gain` times.
+    fn around(&self, j: usize, gain: f32, out: &mut Row) {
+        let last = self.wide.len() - 1;
+        let at = ((j as f32 + 0.5) / TALL as f32 - 0.5).clamp(0.0, last as f32);
+        let (a, b) = (&self.wide[at as usize], &self.wide[(at as usize + 1).min(last)]);
+        let f = at.fract();
+        let row: [[f32; 2]; CELLS] =
+            std::array::from_fn(|c| std::array::from_fn(|k| gain * (a[c][k] + f * (b[c][k] - a[c][k]))));
+        for i in 0..P {
+            let at = ((i as f32 + 0.5) / ACROSS as f32 - 0.5).clamp(0.0, (CELLS - 1) as f32);
+            let (a, b) = (row[at as usize], row[(at as usize + 1).min(CELLS - 1)]);
+            let f = at.fract();
+            out.re[i] = a[0] + f * (b[0] - a[0]);
+            out.im[i] = a[1] + f * (b[1] - a[1]);
         }
     }
 }
@@ -930,9 +1016,31 @@ fast! {
 }
 
 fast! {
-    /// Scales colour down by the share of its power that is noise, the
-    /// noise taken `doubt` times.
-    fn shrink(x: &Row, var: &[f32; P], doubt: f32, out: &mut Row) {
+    /// Adds the pale points of a row to its cells.
+    fn gather(x: &Row, var: &[f32; P], cells: &mut [[f32; 4]; CELLS]) {
+        for (c, s) in cells.iter_mut().enumerate() {
+            let mut add = [[0.0f32; ACROSS]; 4];
+            for l in 0..ACROSS {
+                let i = c * ACROSS + l;
+                let (re, im, v) = (x.re[i], x.im[i], var[i]);
+                let p = (re * re + im * im) / (PALE * PALE + v);
+                let w = 1.0 / (1.0 + p * p);
+                add[0][l] = w * re;
+                add[1][l] = w * im;
+                add[2][l] = w;
+                add[3][l] = w * v;
+            }
+            for (s, a) in s.iter_mut().zip(&add) {
+                *s += a.iter().sum::<f32>();
+            }
+        }
+    }
+}
+
+fast! {
+    /// Scales colour down to that around it (`wide`) by the share of its
+    /// power that is noise, the noise taken `doubt` times.
+    fn shrink(x: &Row, var: &[f32; P], doubt: f32, wide: &Row, out: &mut Row) {
         let mut p = [0.0f32; P + 2];
         for i in 0..P {
             p[i + 1] = x.re[i] * x.re[i] + x.im[i] * x.im[i];
@@ -942,8 +1050,8 @@ fast! {
         for i in 0..P {
             let mean = (p[i] + p[i + 1] + p[i + 2]) * (1.0 / 3.0);
             let g = (1.0 - doubt * var[i] / (mean + 1e-9)).max(0.0);
-            out.re[i] = g * x.re[i];
-            out.im[i] = g * x.im[i];
+            out.re[i] = g * x.re[i] + (1.0 - g) * wide.re[i];
+            out.im[i] = g * x.im[i] + (1.0 - g) * wide.im[i];
         }
     }
 }
@@ -1335,6 +1443,75 @@ mod tests {
         assert!(shown[40..].iter().all(|&c| c < 0.1), "{:?}", &shown[40..]);
     }
 
+    /// Field `s` at a C/N of `db`, with the noise of the bursts and of the
+    /// picture against what that says, and the colour of each point.
+    fn air(s: u64, db: f64, burst: f64, picture: f64, noise: &mut Noise, colour: impl Fn(usize) -> f64) -> Field {
+        let mut f = Field::new(VideoStandard::Ntsc, s, openvrx_core::FieldParity::First);
+        let keep = left(10f64.powf(0.1 * db));
+        for n in 0..f.lines {
+            let t = (s as f64 * 262.5 + n as f64) * LINE;
+            // The filter before leaves noise that is alike over about four
+            // points: that is what makes blotches.
+            let power = |i: usize| 0.5 * 10f64.powf(-0.1 * db) * if i < P { picture } else { burst };
+            let e: Vec<[f64; 2]> = (0..P + 4).map(|i| noise.pair(power(i))).collect();
+            let v = |i: usize, a: f64| {
+                let sum = |c: usize| e[i..i + 4].iter().map(|e| e[c]).sum::<f64>();
+                [(0.068 * (a * keep + sum(0))) as f32, (0.068 * sum(1)) as f32]
+            };
+            let uv = (0..P).map(|i| v(i, colour(i))).collect();
+            f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(P, 1.0), uv });
+            f.quality[n].cn_db = db as f32;
+            f.quality[n].flags = LineFlags(0);
+        }
+        f
+    }
+
+    /// A wall with a faint tint all over came out as patches of that colour
+    /// on grey, where the noise happened to lift it over the limit. And the
+    /// tint must go with the wall: nothing of it over the next picture.
+    #[test]
+    fn a_pale_wall_has_no_patches() {
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(openvrx_core::FieldParity::First);
+        for (db, tint) in [(5.0, 0.13), (-2.0, 0.2)] {
+            let (mut noise, mut w) = (Noise(23), Weak::new());
+            let (mut sum, mut square, mut n, mut after) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for s in 0..130 {
+                let wall = s < 120;
+                let db = if s < 40 { 12.0 } else { db };
+                let mut f = air(s, db, 0.3, 0.45, &mut noise, |_| if wall { tint } else { 0.0 });
+                for l in 0..f.lines {
+                    for (i, v) in f.line_mut(l).iter_mut().enumerate() {
+                        *v = if wall { 30.0 } else { 60.0 * (i / 200 % 2) as f32 };
+                    }
+                }
+                w.begin(s, p.active_lines_per_field as usize);
+                for l in 0..f.lines {
+                    w.step(&f, l, first, &k);
+                    w.advance(false);
+                }
+                w.advance(true);
+                for r in &w.shown[20..220] {
+                    let row = &r.re[8..P - 8];
+                    if s >= 80 && wall {
+                        sum += row.iter().map(|&v| v as f64).sum::<f64>();
+                        square += row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+                        n += row.len() as f64;
+                    } else if s >= 122 {
+                        after += row.iter().map(|&v| v as f64).sum::<f64>() / (8.0 * 200.0 * row.len() as f64);
+                    }
+                }
+            }
+            let mean = sum / n;
+            let uneven = (square / n - mean * mean).sqrt() / mean;
+            println!("at {db} dB a tint of {tint} is shown as {mean:.3}, uneven by {:.0} %, then {after:.3}", 100.0 * uneven);
+            assert!((0.8..1.15).contains(&(mean / tint)), "a tint of {tint} shown as {mean}");
+            assert!(uneven < 0.35, "patches: uneven by {uneven} of the tint");
+            assert!(after < 0.15 * tint, "{after} left on the next picture");
+        }
+    }
+
     /// Leftover noise must not tint a grey wall, and a pale colour beside it
     /// must not be taken for that.
     #[test]
@@ -1347,31 +1524,15 @@ mod tests {
         // Noise in the bursts and in the picture, against what the C/N says:
         // on the air the bursts show less of it. The last one is a cable.
         for (db, burst, picture, most, least) in
-            [(6.0, 0.3, 0.45, 0.007, 0.14), (-3.0, 0.3, 0.45, 0.0018, 0.05), (6.0, 1.0, 1.0, 0.01, 0.145)]
+            [(6.0, 0.3, 0.45, 0.007, 0.17), (-3.0, 0.3, 0.45, 0.004, 0.15), (6.0, 1.0, 1.0, 0.01, 0.17)]
         {
             let (mut noise, mut w) = (Noise(17), Weak::new());
-            let (mut wall, mut pale, mut rows) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut wall, mut edge, mut pale, mut rows) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for s in 0..120 {
-                let mut f = Field::new(VideoStandard::Ntsc, s, FieldParity::First);
+                // Stronger at first, for the reference.
+                let db = if s < 40 { 12.0 } else { db };
+                let f = air(s, db, burst, picture, &mut noise, |i| if i < P / 2 { 0.0 } else { 0.2 });
                 w.begin(s, p.active_lines_per_field as usize);
-                for n in 0..f.lines {
-                    let t = (s as f64 * 262.5 + n as f64) * LINE;
-                    // Stronger at first, for the reference.
-                    let db = if s < 40 { 12.0 } else { db };
-                    let keep = left(10f64.powf(0.1 * db));
-                    // The filter before leaves noise that is alike over about
-                    // four points: that is what makes blotches.
-                    let power = |i: usize| 0.5 * 10f64.powf(-0.1 * db) * if i < P { picture } else { burst };
-                    let e: Vec<[f64; 2]> = (0..P + 4).map(|i| noise.pair(power(i))).collect();
-                    let v = |i: usize, a: f64| {
-                        let sum = |c: usize| e[i..i + 4].iter().map(|e| e[c]).sum::<f64>();
-                        [(0.068 * (a * keep + sum(0))) as f32, (0.068 * sum(1)) as f32]
-                    };
-                    let uv = (0..P).map(|i| v(i, if i < P / 2 { 0.0 } else { 0.2 })).collect();
-                    f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(P, 1.0), uv });
-                    f.quality[n].cn_db = db as f32;
-                    f.quality[n].flags = LineFlags(0);
-                }
                 for n in 0..f.lines {
                     w.step(&f, n, first, &k);
                     w.advance(false);
@@ -1380,18 +1541,27 @@ mod tests {
                 if s >= 80 {
                     let points = (P / 2 - 16) as f64;
                     for r in &w.shown[20..220] {
-                        wall += (8..P / 2 - 8).map(|i| r.re[i].hypot(r.im[i]) as f64).sum::<f64>() / points;
+                        // Next to the colour the wide average may leave a
+                        // little of it: that is no noise, and counts apart.
+                        let tint = |i: std::ops::Range<usize>| {
+                            let n = i.len() as f64;
+                            i.map(|i| r.re[i].hypot(r.im[i]) as f64).sum::<f64>() / n
+                        };
+                        wall += tint(8..P / 2 - 16);
+                        edge += tint(P / 2 - 16..P / 2);
                         pale += (P / 2 + 8..P - 8).map(|i| r.re[i] as f64).sum::<f64>() / points;
                         rows += 1.0;
                     }
                 }
             }
             let (wall, pale) = (wall / rows, pale / rows);
-            println!("at {db} dB: {wall:.4} of tint on the wall, the colour of 0.2 shown as {pale:.3}");
-            seen.push((wall < most, pale > least));
+            let edge = edge / rows;
+            println!("at {db} dB: {wall:.4} of tint on the wall, {edge:.3} at its edge, the colour of 0.2 shown as {pale:.3}");
+            seen.push((wall < most, edge < 0.03, pale > least));
         }
         assert!(seen.iter().all(|s| s.0), "tint on the wall");
-        assert!(seen.iter().all(|s| s.1), "the pale colour is gone");
+        assert!(seen.iter().all(|s| s.1), "the pale colour runs into the wall");
+        assert!(seen.iter().all(|s| s.2), "the pale colour is gone");
     }
 
     /// On a strong signal the picture does not wait for the remembering.
@@ -1478,7 +1648,7 @@ mod tests {
         let mut shown = Vec::new();
         for _ in 0..18 {
             update(&EMPTY, 0.0, 1e6, 0.0, FAR.1, &mut mean, &mut var);
-            shrink(&mean, &var, 1.0, &mut out);
+            shrink(&mean, &var, 1.0, &EMPTY, &mut out);
             shown.push(out.re[5]);
         }
         assert!(shown[1] < -0.3 && shown[17].abs() < 0.02, "{shown:?}");
