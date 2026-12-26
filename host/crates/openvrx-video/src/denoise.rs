@@ -629,6 +629,16 @@ fn box3_ninth(col: &[f32], out: &mut [f32]) {
     out[w - 1] = (col[w - 2] + col[w - 1] + col[w - 1]) * (1.0 / 9.0);
 }
 
+/// Zero for a value no picture can show. Where the colour is off, U and V are
+/// exactly 0 and what the recursion remembers of them shrinks with every field.
+/// After some seconds it would be denormal (below 1e-38): each operation on
+/// such a number costs the processor over a hundred cycles, and the smallest
+/// of them round back to themselves instead of to 0.
+#[inline(always)]
+fn settle(v: f32) -> f32 {
+    if v.abs() < 1e-20 { 0.0 } else { v }
+}
+
 /// Motion-gated recursive blend of one row (all planes); writes the luma
 /// blend factors to `ky`.
 #[allow(clippy::too_many_arguments)]
@@ -661,8 +671,8 @@ fn temporal_kernel(
         let k_y = if off { 0.0 } else { p.kmax_y * gy };
         let k_c = if off { 0.0 } else { p.kmax_c * gc };
         oy[x] = cyx + k_y * (ryx - cyx);
-        ou[x] = cux + k_c * (rux - cux);
-        ov[x] = cvx + k_c * (rvx - cvx);
+        ou[x] = settle(cux + k_c * (rux - cux));
+        ov[x] = settle(cvx + k_c * (rvx - cvx));
         ky[x] = k_y;
     }
 }

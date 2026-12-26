@@ -157,6 +157,15 @@ dispatch! {
     }
 }
 
+dispatch! {
+    /// Real and imaginary parts apart.
+    fn split_iq(iq: &[Complex32], re: &mut [f32], im: &mut [f32]) {
+        for ((z, r), i) in iq.iter().zip(re).zip(im) {
+            (*r, *i) = (z.re, z.im);
+        }
+    }
+}
+
 /// Simple FIFO delay line with a fixed delay.
 #[derive(Clone, Debug)]
 struct Delay<T: Copy> {
@@ -229,7 +238,8 @@ struct Ask {
     /// The channel filter's output, when the follower demodulates it.
     re: Vec<f32>,
     im: Vec<f32>,
-    /// Otherwise the demodulated block (rad per sample) and its |z|^2.
+    /// `d` is the demodulated block (rad per sample) and `envd` its |z|^2.
+    /// Otherwise `d` is what the follower starts from.
     demodulated: bool,
     d: Vec<f32>,
     envd: Vec<f32>,
@@ -275,7 +285,7 @@ struct Middle {
 /// Lowest and highest legal video frequency (sync tip, peak white) after an
 /// NCO at `shift`, while locked.
 fn level_range(snap: &TbcSnap, shift: f64) -> Option<(f64, f64)> {
-    let (tip, blank) = snap.levels.filter(|_| snap.lock == LockState::Locked)?;
+    let (tip, blank) = snap.levels.filter(|_| snap.levels_hold)?;
     let sync = -(snap.standard?.params().sync_ire as f64);
     let white = blank + (blank - tip) * 100.0 / sync;
     Some((tip.min(white) - shift, tip.max(white) - shift))
@@ -302,9 +312,7 @@ impl Middle {
                 let legal = ask.snap.as_ref().and_then(|s| level_range(s, shift_now));
                 f.process(&mut ask.re, &mut ask.im, legal.map(|(a, b)| ((a / k_hz) as f32, (b / k_hz) as f32)), &mut ask.d);
                 if let Some(s) = &mut self.colour {
-                    let (cos, sin) = f.mixer();
-                    mid.colour.mixer[0].extend_from_slice(cos);
-                    mid.colour.mixer[1].extend_from_slice(sin);
+                    f.swap_mixer(&mut mid.colour.mixer);
                     mid.colour_sent = s.submit(&mut mid.colour);
                 }
                 power(&ask.re, &ask.im, &mut ask.envd);
@@ -317,7 +325,7 @@ impl Middle {
         // Click repair.
         let chs_power = ask.p_raw * ask.cn_lin / (1.0 + ask.cn_lin) + (ask.p_raw / (1.0 + ask.cn_lin) * nfrac).max(1e-9);
         self.clicks.video_bounds = match (self.margin_ire, &ask.snap) {
-            (Some(m), Some(TbcSnap { levels: Some((tip, blank)), standard: Some(std), lock: LockState::Locked, .. })) if m >= 0.0 => {
+            (Some(m), Some(TbcSnap { levels: Some((tip, blank)), standard: Some(std), levels_hold: true, .. })) if m >= 0.0 => {
                 // The last locked levels are absolute Hz. The discriminator
                 // sees radians per sample relative to the current NCO.
                 let hz_per_ire = (tip - blank) / std.params().sync_ire as f64;
@@ -375,9 +383,10 @@ struct ColourBlock {
 
 impl ColourBlock {
     fn clear(&mut self) {
-        for b in self.wide.iter_mut().chain(&mut self.mixer) {
+        for b in &mut self.wide {
             b.clear();
         }
+        // `mixer` keeps its length: the follower writes over all of it.
         self.out.uv.clear();
     }
 
@@ -510,6 +519,8 @@ impl Mid {
 #[derive(Copy, Clone, Debug)]
 struct TbcSnap {
     levels: Option<(f64, f64)>,
+    /// Whether they still stand for the signal ([`Tbc::levels_hold`]).
+    levels_hold: bool,
     lock: LockState,
     standard: Option<VideoStandard>,
     report: sync::SyncReport,
@@ -566,6 +577,7 @@ impl Back {
     fn snap(&self) -> TbcSnap {
         TbcSnap {
             levels: self.tbc.levels_hz(),
+            levels_hold: self.tbc.levels_hold(),
             lock: self.tbc.lock_state(),
             standard: self.tbc.standard(),
             report: self.tbc.report,
@@ -1147,7 +1159,9 @@ impl RxDsp {
         im.clear();
         words.clear();
         self.unpack.push(data, &mut re, &mut im, want_words.then_some(&mut words));
-        self.run(&mut re, &mut im, want_words.then_some(&words[..]), host_ns, out);
+        out.append(&mut self.held);
+        self.run_blocks(&mut re, &mut im, want_words.then_some(&words[..]), host_ns, out);
+        self.end_push(out);
         self.re = re;
         self.im = im;
         self.words = words;
@@ -1160,11 +1174,16 @@ impl RxDsp {
         let t0 = Instant::now();
         let mut re = std::mem::take(&mut self.re);
         let mut im = std::mem::take(&mut self.im);
-        re.clear();
-        im.clear();
-        re.extend(iq.iter().map(|z| z.re));
-        im.extend(iq.iter().map(|z| z.im));
-        self.run(&mut re, &mut im, None, host_ns, out);
+        out.append(&mut self.held);
+        // Block by block, so that a block is still in the cache when it is
+        // worked on.
+        for part in iq.chunks(self.block()) {
+            re.resize(part.len(), 0.0);
+            im.resize(part.len(), 0.0);
+            split_iq(part, &mut re, &mut im);
+            self.run_blocks(&mut re, &mut im, None, host_ns, out);
+        }
+        self.end_push(out);
         self.re = re;
         self.im = im;
         self.account(t0);
@@ -1185,9 +1204,13 @@ impl RxDsp {
         }
     }
 
-    fn run(&mut self, re: &mut [f32], im: &mut [f32], words: Option<&[u16]>, host_ns: u64, out: &mut Vec<LineRecord>) {
-        out.append(&mut self.held);
-        let b = self.cfg.block.max(256);
+    /// Processing block in samples.
+    fn block(&self) -> usize {
+        self.cfg.block.max(256)
+    }
+
+    fn run_blocks(&mut self, re: &mut [f32], im: &mut [f32], words: Option<&[u16]>, host_ns: u64, out: &mut Vec<LineRecord>) {
+        let b = self.block();
         let mut pos = 0;
         while pos < re.len() {
             let e = (pos + b).min(re.len());
@@ -1201,6 +1224,9 @@ impl RxDsp {
             self.submit(mid);
             pos = e;
         }
+    }
+
+    fn end_push(&mut self, out: &mut Vec<LineRecord>) {
         if !self.overlap {
             self.finish_back(0, out);
         }
@@ -1379,8 +1405,8 @@ impl RxDsp {
         };
         let shift_now = self.nco.shift_hz();
         mid.ask.demodulated = lut || !self.apart;
+        mid.ask.d.resize(n, 0.0);
         if mid.ask.demodulated {
-            mid.ask.d.resize(n, 0.0);
             mid.ask.envd.resize(n, 0.0);
         }
         if lut {
@@ -1399,13 +1425,14 @@ impl RxDsp {
             self.chan.process(re, im);
             if mid.ask.demodulated {
                 power(re, im, &mut mid.ask.envd);
-                lap(&mut self.stage_ns, 1);
-                self.demod.process(re, im, chs, &mut mid.ask.d);
             } else {
                 mid.ask.re.extend_from_slice(re);
                 mid.ask.im.extend_from_slice(im);
-                lap(&mut self.stage_ns, 1);
             }
+            lap(&mut self.stage_ns, 1);
+            // With a follower this is its first look at the frequency, done
+            // here because the front half has the time.
+            self.demod.process(re, im, chs, &mut mid.ask.d);
         }
         lap(&mut self.stage_ns, 2);
         let d_ck = (self.d_pre + self.d_clicks) as i64;
@@ -1467,8 +1494,8 @@ impl RxDsp {
         let cfg = &self.cfg.afc;
         let lim = cfg.max_shift_frac as f64 * self.fs;
         let cur = self.nco.shift_hz();
-        let target = match (self.snap.levels, self.snap.lock) {
-            (Some((tip, blank)), LockState::Locked) => {
+        let target = match (self.snap.levels, self.snap.levels_hold) {
+            (Some((tip, blank)), true) => {
                 self.afc_lines += new_lines as u64;
                 if self.afc_lines < 64 {
                     return;

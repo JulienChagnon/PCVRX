@@ -14,11 +14,15 @@
 //!    degrees within a few ms around a signal dip, burst and picture alike:
 //!    a second, fast filter follows that line by line and returns to the slow
 //!    phase where there is nothing to read.
-//! 2. Smoothing by the noise, which follows from the C/N alone (2 / CNR of
-//!    the burst's power): wider when weaker, lines weighted by their C/N.
+//! 2. Smoothing by the noise, which follows from the C/N (2 / CNR of the
+//!    burst's power, less if the bursts show less): wider when weaker, lines
+//!    weighted by what is left of the signal in them. The C/N of one line is
+//!    a rough reading, so the mean over its neighbours counts. By that the
+//!    colour can be used down to about -10 dB.
 //! 3. An average over about four fields that a change of colour resets, point
 //!    by point, or everywhere at a cut. A line with no signal adds nothing:
-//!    the last colour stays and fades within about a quarter of a second.
+//!    the last colour stays and fades within about a quarter of a second,
+//!    also when the reference itself is lost.
 //!
 //! What is left is scaled down where it is not above its own noise, so grey
 //! areas stay grey.
@@ -88,6 +92,31 @@ const BLOCK: usize = 64;
 const STILL_IRE: (f32, f32) = (5.0, 12.0);
 /// Swing of the lines' C/N (dB) from which that begins, and is in full use.
 const SWING_DB: (f32, f32) = (1.0, 2.5);
+/// The C/N reading of a line (dB) cannot go lower: it found no carrier.
+const NO_CARRIER_DB: f32 = -9.95;
+/// Time constant (lines) of the mean of the C/N ratio, and the least mean at
+/// which a line still counts.
+const NEAR: f32 = 5.0;
+const DEAD: f32 = 0.05;
+/// Distance from the average (squared, in noise powers) from which a point
+/// is taken for another colour: in a new picture, and in one that has stayed
+/// for ten fields.
+const FAR: (f32, f32) = (6.0, 12.0);
+/// C/N ratio below which the noise grows no further: signal and noise are
+/// both taken relative to what is received in all.
+const NOISE_FLOOR: f64 = 0.075;
+/// Trust in the reference from which its colour is used, and in full.
+const TRUST: (f32, f32) = (7.0, 10.0);
+/// Lines (about) for which the last trusted colour may stay without a
+/// reference. It has faded long before.
+const HOLD_LINES: f32 = 5000.0;
+
+/// Share of the colour the receiver still delivers at a C/N ratio: the
+/// carrier it is read against drowns in noise as well. (Measured on flights;
+/// a mean over a few lines is rough, so it never goes to nothing.)
+fn left(cnr: f64) -> f64 {
+    0.35 + 0.65 / (1.0 + (0.12 / cnr.max(1e-3)).powi(4))
+}
 
 /// Burst phase and frequency error in the receiver's time.
 #[derive(Clone, Debug)]
@@ -121,6 +150,10 @@ struct Reference {
     /// Mean distance of the lines' C/N (dB) from it: a signal that comes and
     /// goes has echoes, one from a cable or close by does not.
     swing_db: f64,
+    /// Sums over the bursts since the lock, each counted by what it can tell
+    /// and forgotten the same way, so a fade does not wipe out what the
+    /// strong lines said: expected share, in-phase part, its variance.
+    seen: [f64; 3],
 }
 
 impl Reference {
@@ -146,6 +179,7 @@ impl Reference {
             excess: 0.0,
             usual_db: f64::NAN,
             swing_db: 0.0,
+            seen: [0.0; 3],
         }
     }
 
@@ -154,9 +188,10 @@ impl Reference {
         self.phase + self.echo
     }
 
-    /// One line's burst at time `t`, received at the C/N `cnr` (ratio); the
-    /// phase then holds for `t`.
-    fn step(&mut self, t: f64, burst: [f32; 2], cnr: f64) {
+    /// One line's burst at time `t`, received at the C/N `cnr` (ratio, mean
+    /// of the lines around) and `db` (this line alone); the phase then holds
+    /// for `t`.
+    fn step(&mut self, t: f64, burst: [f32; 2], cnr: f64, db: f64) {
         let dt = t - self.last_t;
         if !(0.0..0.5).contains(&dt) {
             // First line, a long gap or a restarted clock.
@@ -184,13 +219,23 @@ impl Reference {
         let (s2, c2) = self.echo.sin_cos();
         let (re, im) = (re * c2 + im * s2, im * c2 - re * s2);
         self.power += (x * x + y * y - self.power) / 200.0;
-        self.amp += (re - self.amp) / 200.0;
-        let d = re - self.amp;
-        self.noise += (d * d + im * im - self.noise) / 200.0;
-        self.excess += ((d * d + im * im) * cnr - self.excess) / 200.0;
+        let left = left(cnr);
+        let d = re - self.amp * left;
+        let off = d * d + im * im;
+        self.noise += (off - self.noise) / 200.0;
+        self.excess += (off * cnr - self.excess) / 200.0;
+        // 200 good lines are remembered, or more weak ones, but not for
+        // longer than a few seconds.
+        let tells = cnr.min(1.0) * left;
+        let keep = (1.0 - tells / 200.0 - dt / 4.0).max(0.0);
+        self.seen[0] = keep * self.seen[0] + tells * left;
+        self.seen[1] = keep * self.seen[1] + tells * re;
+        self.seen[2] = keep * keep * self.seen[2] + tells * tells * off;
+        if self.seen[0] > 20.0 {
+            self.amp = self.seen[1] / self.seen[0];
+        }
         // Around a dip far below the usual C/N the echoes can turn the phase
         // by any amount within a few lines: what it was says little then.
-        let db = 10.0 * cnr.max(1e-3).log10();
         if self.usual_db.is_nan() {
             self.usual_db = db;
         }
@@ -200,11 +245,11 @@ impl Reference {
             self.echo_var = self.echo_var.max(DIP_VAR);
         }
         if self.locked {
-            let amp = self.amp.max(1e-4);
+            let amp = self.amp.max(1e-4) * left;
             // Not better than the bursts have been lately for their C/N: a
             // camera without colour has no burst at any. (For their C/N: the
             // noise of a dip would hold it back for a field after the dip.)
-            let r = (self.excess / (8.0 * amp * amp)).max(1.0) / cnr + 0.002;
+            let r = (self.excess / (8.0 * amp * amp)).max(self.quiet()) / cnr.max(NOISE_FLOOR) + 0.002;
             // Past a quarter turn the sine falls again: full size there.
             let e = if re > 0.0 { im } else { re.hypot(im).copysign(im) } / amp;
             let k = self.echo_var / (self.echo_var + r);
@@ -252,6 +297,7 @@ impl Reference {
                 self.groups = 0;
                 self.amp = m[0].hypot(m[1]);
                 self.noise = self.power;
+                self.seen = [0.0; 3];
             }
             return;
         }
@@ -276,7 +322,13 @@ impl Reference {
         if !self.locked || self.groups * GROUP < 200 {
             return 0.0;
         }
-        self.amp.max(0.0) / (self.noise / 200.0 + 1e-12).sqrt()
+        self.seen[1].max(0.0) / (2.0 * self.seen[2] + 1e-12).sqrt()
+    }
+
+    /// Noise of the bursts against 2 / CNR of their power (at most 1). A
+    /// transmitter with a larger swing has less of it at the same C/N.
+    fn quiet(&self) -> f64 {
+        (self.excess / (2.0 * self.amp * self.amp).max(1e-9)).clamp(0.3, 1.0)
     }
 }
 
@@ -295,8 +347,12 @@ pub(crate) struct Weak {
     cn: f32,
     kernel_cn: f32,
     kernel: ([f32; 9], [f32; 9]),
+    /// Mean C/N ratio of the last lines.
+    near: f32,
+    /// How far the reference was trusted lately.
+    held: f32,
     /// Lines of the field: colour against the reference (burst = 1), smoothed
-    /// along the line; C/N (ratio) of each, 0 = missing.
+    /// along the line; weight of each (1 / its noise), 0 = missing.
     line: Vec<Row>,
     ratio: Vec<f32>,
     noise: Vec<f32>,
@@ -358,6 +414,8 @@ impl Weak {
             cn: f32::NAN,
             kernel_cn: f32::NAN,
             kernel: Default::default(),
+            near: 1.0,
+            held: 0.0,
             line: Vec::new(),
             ratio: Vec::new(),
             noise: Vec::new(),
@@ -446,11 +504,13 @@ impl Weak {
         } else {
             self.cn = if self.cn.is_finite() { self.cn + (q.cn_db - self.cn) / 64.0 } else { q.cn_db };
             let tb = w.t + WeakColour::BURST * w.dt;
-            let cnr = 10f32.powf(0.1 * q.cn_db.clamp(-20.0, 20.0));
-            let lost = q.flags.contains(LineFlags::SAMPLES_LOST);
-            self.reference.step(tb, w.burst, if lost { 0.01 } else { cnr as f64 });
-            if !lost {
-                self.ratio[j] = cnr;
+            if q.flags.contains(LineFlags::SAMPLES_LOST) {
+                self.reference.step(tb, w.burst, 0.01, -20.0);
+            } else {
+                let cnr = if q.cn_db > NO_CARRIER_DB { 10f32.powf(0.1 * q.cn_db.min(20.0)) } else { 0.0 };
+                self.near += (cnr - self.near) / NEAR;
+                self.ratio[j] = self.near.max(0.002);
+                self.reference.step(tb, w.burst, self.ratio[j] as f64, q.cn_db as f64);
                 let picture = field.line(n)[k.active.start..].chunks_exact(BLOCK);
                 for (o, b) in self.luma[j].iter_mut().zip(picture) {
                     *o = b.iter().sum::<f32>() / BLOCK as f32;
@@ -461,10 +521,16 @@ impl Weak {
         let amp = self.reference.amp as f32;
         // Half the phase swing of a burst of 3 IRE at the usual deviation.
         self.known[j] = self.reference.locked;
-        if amp > 0.013 && trust > 3.5 && self.cn.is_finite() {
-            self.weight[j] = (1.0 - smoothstep(FADE_DB.0, FADE_DB.1, self.cn)) * smoothstep(3.5, 5.0, trust);
+        // Without a trusted reference the last colour is still shown, and
+        // fades. Not after a new start: that is another picture.
+        self.held *= if self.reference.locked { 1.0 - 1.0 / HOLD_LINES } else { 0.0 };
+        if amp > 0.013 && trust > TRUST.0 {
+            self.held = self.held.max(smoothstep(TRUST.0, TRUST.1, trust));
         } else {
             self.ratio[j] = 0.0;
+        }
+        if self.cn.is_finite() {
+            self.weight[j] = (1.0 - smoothstep(FADE_DB.0, FADE_DB.1, self.cn)) * self.held;
         }
         if self.ratio[j] > 0.0 {
             let uv: &[[f32; 2]; P] = w.uv[..].try_into().expect("a full row");
@@ -474,6 +540,8 @@ impl Weak {
             let step = (r.freq * w.dt * WeakColour::STEP as f64) as f32;
             let middle = WeakColour::FIRST as f64 + (WeakColour::STEP * P / 2) as f64 - WeakColour::BURST;
             let (s, c) = (r.now() + r.freq * w.dt * middle).sin_cos();
+            // (Made whole again: divided by what is left of the colour.)
+            let amp = amp * left(self.ratio[j] as f64) as f32;
             let (s, c) = (s as f32 / amp, c as f32 / amp);
             let mut raw = EMPTY;
             turn_back(uv, s, c, step, &mut raw);
@@ -483,7 +551,10 @@ impl Weak {
             // Noise power of one point after it (2 / CNR is the burst's,
             // averaged over 3.4 points).
             let gain = taps[0] * taps[0] + 2.0 * taps[1..].iter().map(|t| t * t).sum::<f32>();
-            self.noise[j] = 3.4 * gain * 2.0 / self.ratio[j];
+            let cnr = self.ratio[j] as f64;
+            let noise = self.reference.quiet() * 2.0 / (cnr.max(NOISE_FLOOR) * left(cnr).powi(2));
+            self.noise[j] = 3.4 * gain * noise as f32;
+            self.ratio[j] = if self.near < DEAD { 0.0 } else { 1.0 / self.noise[j] };
             self.turned[j] = compare(&self.line[j], self.noise[j], &self.mean[j], &self.var[j]);
         }
     }
@@ -619,11 +690,18 @@ impl Weak {
             self.align(j, &mut x);
             self.age[j] = if cut > 0.5 { 0.0 } else { (self.age[j] + 1.0).min(30.0) };
         }
-        let share = update(&x, gain, nv, cut, &mut self.mean[j], &mut self.var[j]);
+        // Judged against the noise a C/N can have at most: echoes in a dip
+        // move the values too, and must not pass for another picture.
+        let far = FAR.0 + (FAR.1 - FAR.0) * (self.age[j] / 10.0).min(1.0);
+        let far = far / self.reference.quiet() as f32;
+        let share = update(&x, gain, nv, cut, far, &mut self.mean[j], &mut self.var[j]);
         self.changed += (share - self.changed) / 12.0;
         // At the weakest, leftover noise is wide enough to look like
-        // blotches of colour: ask for more than the noise power there.
-        let doubt = 3.0 - 2.0 * smoothstep(-1.0, 4.0, self.cn);
+        // blotches of colour: ask for more than the noise power there. Also
+        // where the bursts show little noise, as all do on the air: echoes add
+        // some to the picture that the bursts know nothing of. (Asking for
+        // still more makes grey walls calmer, but pale colours go too.)
+        let doubt = (self.reference.quiet() as f32).powf(-0.5) + 1.5 * (1.0 - smoothstep(-1.0, 4.0, self.cn));
         shrink(&self.mean[j], &self.var[j], doubt, &mut self.shown[j]);
     }
 
@@ -782,19 +860,21 @@ fn blend(w: f32, x: &[f32], out: &mut [f32]) {
 
 fast! {
     /// Takes the row `gain * x` with noise power `nv` into the average.
-    /// Returns the share of points that let the old colour go.
-    fn update(x: &Row, gain: f32, nv: f32, cut: f32, mean: &mut Row, var: &mut [f32; P]) -> f32 {
+    /// Points more than `far` noise powers off let the old colour go; returns
+    /// their share.
+    fn update(x: &Row, gain: f32, nv: f32, cut: f32, far: f32, mean: &mut Row, var: &mut [f32; P]) -> f32 {
         // Weak but useful rows always count for a quarter.
         let least = 0.25 * (0.15 / nv).min(1.0);
-        let drift = if nv > 0.5 { 4.0 * DRIFT } else { DRIFT };
         let least = least.max(cut);
+        // Without any signal the last colour fades.
+        let drift = if gain == 0.0 { 4.0 * DRIFT } else { DRIFT };
         let mut moved = [0.0f32; P];
         for i in 0..P {
             let (dr, di) = (gain * x.re[i] - mean.re[i], gain * x.im[i] - mean.im[i]);
             let old = var[i] + drift;
-            let far = ((dr * dr + di * di) / (8.0 * (nv + var[i])) - 1.0).max(0.0).min(1.0);
-            moved[i] = far;
-            let a = (old / (old + nv)).max(least).max(far);
+            let new = ((dr * dr + di * di) / (far * (nv + var[i])) - 1.0).max(0.0).min(1.0);
+            moved[i] = new;
+            let a = (old / (old + nv)).max(least).max(new);
             mean.re[i] += a * dr;
             mean.im[i] += a * di;
             var[i] = ((1.0 - a) * (1.0 - a) * old + a * a * nv).min(1.0);
@@ -842,12 +922,19 @@ mod tests {
 
     const LINE: f64 = 1.0 / 15734.264;
 
+    impl Reference {
+        /// A line whose own C/N reading is exact.
+        fn line(&mut self, t: f64, burst: [f32; 2], cnr: f64) {
+            self.step(t, burst, cnr, 10.0 * cnr.log10());
+        }
+    }
+
     /// `lines` bursts 330 Hz off with noise power `n` of the burst's.
     fn feed(r: &mut Reference, t: &mut f64, lines: usize, amp: f64, n: f64, noise: &mut Noise) {
         for _ in 0..lines {
             let p = TAU * 330.0 * *t + 1.0;
             let e = noise.pair(n);
-            r.step(*t, [(amp * (p.cos() + e[0])) as f32, (amp * (p.sin() + e[1])) as f32], 2.0 / n);
+            r.line(*t, [(amp * (p.cos() + e[0])) as f32, (amp * (p.sin() + e[1])) as f32], 2.0 / n);
             *t += LINE;
         }
     }
@@ -864,7 +951,7 @@ mod tests {
             let p = TAU * 330.0 * t + 1.0 + 60f64.to_radians() * dip * if k / 787 % 2 == 0 { 1.0 } else { -1.0 };
             let cnr = 10f64.powf(1.5 * (1.0 - dip));
             let e = noise.pair(2.0 / cnr);
-            r.step(t, [(0.068 * (p.cos() + e[0])) as f32, (0.068 * (p.sin() + e[1])) as f32], cnr);
+            r.line(t, [(0.068 * (p.cos() + e[0])) as f32, (0.068 * (p.sin() + e[1])) as f32], cnr);
             if k > 10_000 {
                 worst.push(wrap_pi(r.now() - p).to_degrees().powi(2));
                 slow.push(wrap_pi(r.phase - p).to_degrees().powi(2));
@@ -887,7 +974,7 @@ mod tests {
                 let p = TAU * 330.0 * t + 1.0 + if k < 20 { 0.0 } else { side * 100f64.to_radians() };
                 let e = noise.pair(2.0 / cnr);
                 let a = if k < 40 { 0.0 } else { 0.068 };
-                r.step(t, [(a * p.cos() + 0.068 * e[0]) as f32, (a * p.sin() + 0.068 * e[1]) as f32], cnr);
+                r.line(t, [(a * p.cos() + 0.068 * e[0]) as f32, (a * p.sin() + 0.068 * e[1]) as f32], cnr);
                 if k >= 60 {
                     worst = worst.max(wrap_pi(r.now() - p).to_degrees().abs());
                 }
@@ -908,7 +995,7 @@ mod tests {
                 let cnr = if k < 60 { 1.5 } else { 30.0 };
                 let p = TAU * 330.0 * t + 1.0 + side * TAU * (k as f64 / 60.0).min(1.0);
                 let e = noise.pair(0.2 / cnr);
-                r.step(t, [(0.068 * (p.cos() + e[0])) as f32, (0.068 * (p.sin() + e[1])) as f32], cnr);
+                r.line(t, [(0.068 * (p.cos() + e[0])) as f32, (0.068 * (p.sin() + e[1])) as f32], cnr);
                 if k >= 160 {
                     sum += wrap_pi(r.now() - p).to_degrees();
                     n += 1.0;
@@ -929,7 +1016,7 @@ mod tests {
         // A second of nothing, then the same signal again.
         for _ in 0..15734 {
             let e = noise.pair(16.0);
-            r.step(t, [(0.068 * e[0]) as f32, (0.068 * e[1]) as f32], 2.0 / 16.0);
+            r.line(t, [(0.068 * e[0]) as f32, (0.068 * e[1]) as f32], 2.0 / 16.0);
             t += LINE;
         }
         assert!(r.trust() < 3.5, "trust in noise {}", r.trust());
@@ -945,7 +1032,7 @@ mod tests {
             let (mut r, mut t, mut most) = (Reference::new(), 0.0, 0.0f64);
             for _ in 0..100_000 {
                 let e = noise.pair(1.0);
-                r.step(t, [e[0] as f32 * 0.1, e[1] as f32 * 0.1], cnr);
+                r.line(t, [e[0] as f32 * 0.1, e[1] as f32 * 0.1], cnr);
                 t += LINE;
                 most = most.max(r.trust());
             }
@@ -1061,6 +1148,168 @@ mod tests {
         assert!(with[63].abs() < 0.5 * without[63], "held back too little");
     }
 
+    /// Flat colour of size 0.5 that falls from 15 dB to `db` at field 60, with
+    /// rough C/N readings per line: mean colour shown on line 120 per field.
+    fn faded(db: f64, count: u64) -> Vec<[f32; 2]> {
+        use openvrx_core::FieldParity;
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(FieldParity::First);
+        let (mut noise, mut w) = (Noise(13), Weak::new());
+        (0..count)
+            .map(|s| {
+                let mut f = Field::new(VideoStandard::Ntsc, s, FieldParity::First);
+                w.begin(s, p.active_lines_per_field as usize);
+                for n in 0..f.lines {
+                    let cnr = 10f64.powf(0.1 * if s < 60 { 15.0 } else { db });
+                    // As from a camera on the air: half of 2 / CNR in the
+                    // burst, 3.4 times that in one point.
+                    let (size, power) = (0.095 * left(cnr), 1.0 / cnr.max(NOISE_FLOOR));
+                    let mut v = |a: f64, points: f64| {
+                        let e = noise.pair(power * points);
+                        [(size * a + 0.095 * e[0]) as f32, (0.095 * e[1]) as f32]
+                    };
+                    let (burst, uv) = (v(1.0, 1.0), (0..P).map(|_| v(0.5, 3.4)).collect());
+                    f.weak_colour.push(WeakColour { t: (s as f64 * 262.5 + n as f64) * LINE, dt: LINE / 910.0, burst, uv });
+                    // The reading: right on average, never under -10 dB.
+                    let read = cnr * (1.0 + 0.7 * noise.pair(1.0)[0]);
+                    f.quality[n].cn_db = 10.0 * read.max(0.1).log10() as f32;
+                    f.quality[n].flags = LineFlags(0);
+                }
+                for n in 0..f.lines {
+                    w.step(&f, n, first, &k);
+                    w.advance(false);
+                }
+                w.advance(true);
+                let (r, g) = (&w.shown[120], w.weight[120] / P as f32);
+                [g * r.re.iter().sum::<f32>(), g * r.im.iter().sum::<f32>()]
+            })
+            .collect()
+    }
+
+    /// Eight dB under the noise the colour is still there, and right.
+    #[test]
+    fn colour_stays_at_minus_eight_db() {
+        let c = faded(-8.0, 180);
+        println!("shown at -8 dB, of 0.5: {:.2?}", c[58..].iter().map(|c| c[0].hypot(c[1])).collect::<Vec<_>>());
+        for (s, c) in c.iter().enumerate().skip(62) {
+            let (size, turn) = (c[0].hypot(c[1]), c[1].atan2(c[0]).to_degrees());
+            assert!(size > 0.2 && size < 0.75 && turn.abs() < 25.0, "field {s}: size {size}, {turn} degrees off");
+        }
+        let mean = c[80..].iter().map(|c| c[0]).sum::<f32>() / 100.0;
+        // (Paler than it was: scaled down for the noise left in it.)
+        assert!(mean > 0.27 && mean < 0.55, "{mean}");
+    }
+
+    /// With the carrier gone it fades within half a second, and noise does
+    /// not bring colour back.
+    #[test]
+    fn colour_fades_without_a_carrier() {
+        let c = faded(-30.0, 240);
+        let size: Vec<f32> = c.iter().map(|c| c[0].hypot(c[1])).collect();
+        println!("shown after the carrier went: {:.2?}", &size[58..90]);
+        assert!(size[60] > 0.2, "gone at once");
+        assert!(size[90..].iter().all(|&s| s < 0.05), "{:?}", &size[90..]);
+    }
+
+    /// A receiver that starts over (another channel, a long gap) has another
+    /// picture: the last colour is not held over that one.
+    #[test]
+    fn colour_does_not_outlive_the_reference_it_was_read_against() {
+        use openvrx_core::FieldParity;
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(FieldParity::First);
+        let (mut noise, mut w) = (Noise(17), Weak::new());
+        let mut shown = Vec::new();
+        for s in 0..44u64 {
+            // From field 40 on another camera, a second later, without colour.
+            let new = s >= 40;
+            let mut f = Field::new(VideoStandard::Ntsc, if new { s - 40 } else { s }, FieldParity::First);
+            w.begin(f.seq, p.active_lines_per_field as usize);
+            for n in 0..f.lines {
+                let t = (s as f64 * 262.5 + n as f64) * LINE + if new { 1.0 } else { 0.0 };
+                let mut v = |a: f64| {
+                    let e = noise.pair(0.2);
+                    [(0.068 * (a + e[0])) as f32, (0.068 * e[1]) as f32]
+                };
+                let uv = (0..P).map(|_| v(if new { 0.0 } else { 0.5 })).collect();
+                f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(1.0), uv });
+                f.quality[n].cn_db = 10.0;
+                f.quality[n].flags = LineFlags(0);
+            }
+            for n in 0..f.lines {
+                w.step(&f, n, first, &k);
+                w.advance(false);
+            }
+            w.advance(true);
+            let colour = |j: usize| w.weight[j] / P as f32 * w.shown[j].re.iter().sum::<f32>().abs();
+            shown.push((0..w.weight.len()).map(colour).fold(0.0, f32::max));
+        }
+        println!("most colour shown: {:.2?}", &shown[36..]);
+        assert!(shown[39] > 0.4, "no colour before, so this tests nothing");
+        assert!(shown[40..].iter().all(|&c| c < 0.1), "{:?}", &shown[40..]);
+    }
+
+    /// Leftover noise must not tint a grey wall, and a pale colour beside it
+    /// must not be taken for that.
+    #[test]
+    fn a_grey_wall_stays_grey_beside_a_pale_colour() {
+        use openvrx_core::FieldParity;
+        let p = VideoStandard::Ntsc.params();
+        let k = Kernel::new(p, &Default::default());
+        let first = p.first_active_field_line(FieldParity::First);
+        let mut seen = Vec::new();
+        // Noise in the bursts and in the picture, against what the C/N says:
+        // on the air the bursts show less of it. The last one is a cable.
+        for (db, burst, picture, most, least) in
+            [(6.0, 0.3, 0.45, 0.007, 0.14), (-3.0, 0.3, 0.45, 0.0018, 0.05), (6.0, 1.0, 1.0, 0.01, 0.145)]
+        {
+            let (mut noise, mut w) = (Noise(17), Weak::new());
+            let (mut wall, mut pale, mut rows) = (0.0f64, 0.0f64, 0.0f64);
+            for s in 0..120 {
+                let mut f = Field::new(VideoStandard::Ntsc, s, FieldParity::First);
+                w.begin(s, p.active_lines_per_field as usize);
+                for n in 0..f.lines {
+                    let t = (s as f64 * 262.5 + n as f64) * LINE;
+                    // Stronger at first, for the reference.
+                    let db = if s < 40 { 12.0 } else { db };
+                    let keep = left(10f64.powf(0.1 * db));
+                    // The filter before leaves noise that is alike over about
+                    // four points: that is what makes blotches.
+                    let power = |i: usize| 0.5 * 10f64.powf(-0.1 * db) * if i < P { picture } else { burst };
+                    let e: Vec<[f64; 2]> = (0..P + 4).map(|i| noise.pair(power(i))).collect();
+                    let v = |i: usize, a: f64| {
+                        let sum = |c: usize| e[i..i + 4].iter().map(|e| e[c]).sum::<f64>();
+                        [(0.068 * (a * keep + sum(0))) as f32, (0.068 * sum(1)) as f32]
+                    };
+                    let uv = (0..P).map(|i| v(i, if i < P / 2 { 0.0 } else { 0.2 })).collect();
+                    f.weak_colour.push(WeakColour { t, dt: LINE / 910.0, burst: v(P, 1.0), uv });
+                    f.quality[n].cn_db = db as f32;
+                    f.quality[n].flags = LineFlags(0);
+                }
+                for n in 0..f.lines {
+                    w.step(&f, n, first, &k);
+                    w.advance(false);
+                }
+                w.advance(true);
+                if s >= 80 {
+                    let points = (P / 2 - 16) as f64;
+                    for r in &w.shown[20..220] {
+                        wall += (8..P / 2 - 8).map(|i| r.re[i].hypot(r.im[i]) as f64).sum::<f64>() / points;
+                        pale += (P / 2 + 8..P - 8).map(|i| r.re[i] as f64).sum::<f64>() / points;
+                        rows += 1.0;
+                    }
+                }
+            }
+            let (wall, pale) = (wall / rows, pale / rows);
+            println!("at {db} dB: {wall:.4} of tint on the wall, the colour of 0.2 shown as {pale:.3}");
+            seen.push((wall < most, pale > least));
+        }
+        assert!(seen.iter().all(|s| s.0), "tint on the wall");
+        assert!(seen.iter().all(|s| s.1), "the pale colour is gone");
+    }
+
     /// On a strong signal the picture does not wait for the remembering.
     #[test]
     fn a_strong_signal_is_not_held_back() {
@@ -1134,17 +1383,17 @@ mod tests {
     fn average_lets_go_of_a_changed_colour_and_fades_without_signal() {
         let (mut mean, mut var) = (flat(0.0), [1.0; P]);
         for _ in 0..10 {
-            update(&flat(1.0), 1.0, 0.03, 0.0, &mut mean, &mut var);
+            update(&flat(1.0), 1.0, 0.03, 0.0, FAR.1, &mut mean, &mut var);
         }
         assert!((mean.re[5] - 1.0).abs() < 0.02);
         // Another colour: gone within one field.
-        let share = update(&flat(-0.5), 1.0, 0.03, 0.0, &mut mean, &mut var);
+        let share = update(&flat(-0.5), 1.0, 0.03, 0.0, FAR.1, &mut mean, &mut var);
         assert!(share > 0.9 && (mean.re[5] + 0.5).abs() < 0.05, "{share} {}", mean.re[5]);
         // No signal: held at first, gone after 0.3 s.
         let mut out = EMPTY;
         let mut shown = Vec::new();
         for _ in 0..18 {
-            update(&EMPTY, 0.0, 1e6, 0.0, &mut mean, &mut var);
+            update(&EMPTY, 0.0, 1e6, 0.0, FAR.1, &mut mean, &mut var);
             shrink(&mean, &var, 1.0, &mut out);
             shown.push(out.re[5]);
         }

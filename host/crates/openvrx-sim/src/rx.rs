@@ -111,6 +111,10 @@ pub struct Receiver {
     dc_i: Vec<f32>,
     dc_q: f32,
     q_step: i32,
+    /// A Wi-Fi adapter: the channel's distance from its centre (else 0) and
+    /// its receive filter at 40 MS/s (empty for the C5).
+    if_hz: f64,
+    fir: Vec<f32>,
     // Lanes.
     lut_i: Vec<u32>,
     lut_q: Vec<u32>,
@@ -150,6 +154,35 @@ fn dc_table(table: &[(f64, f64)], gain: f64) -> f64 {
     }
 }
 
+/// Symmetric FIR at 40 MS/s with the amplitude response given in dB at some
+/// distances (MHz) from the centre, gain 1 at `at_hz`.
+fn response_fir(points: &[(f64, f64)], at_hz: f64) -> Vec<f32> {
+    const HALF: usize = 20;
+    const GRID: usize = 400;
+    let gain = |mhz: f64| 10f64.powf(crate::config::piecewise(points, mhz) / 20.0);
+    let h: Vec<f64> = (0..=2 * HALF)
+        .map(|j| {
+            let d = j as f64 - HALF as f64;
+            // Average over the band edges' grid (cosine transform).
+            let s: f64 = (0..GRID)
+                .map(|g| {
+                    let f = (g as f64 + 0.5) / GRID as f64 * 0.5;
+                    gain(f * 40.0) * (std::f64::consts::TAU * f * d).cos()
+                })
+                .sum::<f64>()
+                / GRID as f64;
+            s * crate::dsp::kaiser(d / (HALF as f64 + 1.0), 3.0)
+        })
+        .collect();
+    let f0 = at_hz.abs() / 40e6;
+    let at: f64 = h
+        .iter()
+        .enumerate()
+        .map(|(j, v)| v * (std::f64::consts::TAU * f0 * (j as f64 - HALF as f64)).cos())
+        .sum();
+    h.iter().map(|v| (v / at) as f32).collect()
+}
+
 impl Receiver {
     /// Builds receiver `idx`. `start_tx` is the transmitter position of
     /// rx0's first bus sample.
@@ -179,7 +212,18 @@ impl Receiver {
         let normal = Cascade::butterworth_lowpass(5, ChannelFilter::Normal.cutoff_hz() / BUS_HZ);
         // Per-component input std so the normal filter passes sigma_n^2.
         let sigma_n = rc.noise_floor_rms;
-        let noise_std = (sigma_n / (2.0 * normal.noise_gain()).sqrt()) as f32;
+        let mut noise_std = (sigma_n / (2.0 * normal.noise_gain()).sqrt()) as f32;
+        let mut noise_ratio = filt.noise_gain() / normal.noise_gain();
+        let (mut if_hz, mut fir) = (0.0, Vec::new());
+        if let Some(a) = &rc.adapter {
+            if_hz = a.if_hz;
+            fir = response_fir(&a.response, a.if_hz);
+            // The filter's gain is 1 at the channel, so white noise of
+            // variance sigma_n^2 per component over 40 MHz leaves sigma_n^2
+            // in the 20 MHz around it.
+            noise_std = sigma_n as f32;
+            noise_ratio = 2.0 * fir.iter().map(|h| (h * h) as f64).sum::<f64>();
+        }
 
         let ch_hz = cfg.vtx.channel_mhz as f64 * 1e6;
         let lo_offset_hz = rc.lo_offset_hz.unwrap_or(eps_rx * ch_hz);
@@ -187,7 +231,7 @@ impl Receiver {
         let lo = vec![LoSeg {
             m0: 0,
             phase0: 0.0,
-            f0: -lo_offset_hz,
+            f0: if_hz - lo_offset_hz,
             fdot: -lo_drift,
             present: true,
             mhz: cfg.vtx.channel_mhz,
@@ -265,7 +309,7 @@ impl Receiver {
             p0,
             r,
             q,
-            noise_ratio: filt.noise_gain() / normal.noise_gain(),
+            noise_ratio,
             filt,
             noise_std,
             lo_offset_hz,
@@ -285,6 +329,8 @@ impl Receiver {
             dc_i,
             dc_q: rc.dc_q as f32,
             q_step,
+            if_hz,
+            fir,
             lut_i,
             lut_q,
             angle,
@@ -427,7 +473,7 @@ impl Receiver {
                 self.lo.push(LoSeg {
                     m0: m,
                     phase0: phase.rem_euclid(1.0),
-                    f0: delta - lo_err,
+                    f0: self.if_hz + delta - lo_err,
                     fdot: last.fdot,
                     present: delta.abs() < 30e6,
                     mhz: *mhz,
@@ -548,9 +594,92 @@ impl Receiver {
         out
     }
 
+    /// `front_end` of a Wi-Fi adapter. It samples at 40 MS/s, every second
+    /// bus sample; the odd ones repeat the value before them.
+    fn adapter_front_end(&self, tx: &TxBlock, a: u64, b: u64) -> Vec<(i16, i16)> {
+        let (keep, end) = (a.saturating_sub(2), b + 2);
+        let taps = self.fir.len() as u64;
+        // 40 MS/s samples: wanted [k0, k1), with the filter's run-up before.
+        let (k0, k1) = (keep / 2, end.div_ceil(2));
+        let ks = k0.saturating_sub(taps - 1);
+        let n = (k1 - ks) as usize;
+        let (e0, e1) = (2 * ks / ENV_STEP, 2 * k1 / ENV_STEP + 1);
+        let env: Vec<[(f32, f32); 2]> = (e0..=e1).map(|e| self.envelope(e * ENV_STEP)).collect();
+        let ray2 = self.fade2.as_ref().map(|f| f.1);
+        let ns = self.noise_std;
+        let (mut xr, mut xi) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(0);
+        let mut seg_i = self.lo.partition_point(|s| s.m0 <= 2 * ks).max(1) - 1;
+        for j in 0..n {
+            let k = ks + j as u64;
+            let m = 2 * k;
+            if k % NOISE_CHUNK == 0 || j == 0 {
+                rng = rand::rngs::SmallRng::seed_from_u64(mix_seed(&[self.seed, 0x402, k / NOISE_CHUNK]));
+                for _ in 0..(k % NOISE_CHUNK) * 2 {
+                    rng.next_u64();
+                }
+            }
+            while seg_i + 1 < self.lo.len() && self.lo[seg_i + 1].m0 <= m {
+                seg_i += 1;
+            }
+            let lo_ph = self.lo_phase(&self.lo[seg_i], m);
+            let p = self.p_of(m as f64);
+            let ei = (m / ENV_STEP - e0) as usize;
+            let fr = (m % ENV_STEP) as f32 / ENV_STEP as f32;
+            let (ea, eb) = (env[ei], env[ei + 1]);
+            let ray = |r: usize, p: f64| {
+                let ar = ea[r].0 + (eb[r].0 - ea[r].0) * fr;
+                let ai = ea[r].1 + (eb[r].1 - ea[r].1) * fr;
+                let (s, c) = crate::dsp::sincos_turns(tx.phase_at(p) + lo_ph);
+                (ar * c - ai * s, ar * s + ai * c)
+            };
+            let (mut zr, mut zi) = ray(0, p);
+            if let Some(d) = ray2 {
+                let (r, i) = ray(1, p - d);
+                zr += r;
+                zi += i;
+            }
+            xr[j] = zr + ns * crate::dsp::gauss8(rng.next_u64());
+            xi[j] = zi + ns * crate::dsp::gauss8(rng.next_u64());
+        }
+        let filter = |x: &[f32], j: usize| -> f32 {
+            // Symmetric taps: no need to turn them around. Before the
+            // recording's start there is nothing to filter.
+            if j + 1 < self.fir.len() {
+                return 0.0;
+            }
+            let mut acc = [0.0f32; 8];
+            let src = &x[j + 1 - self.fir.len()..=j];
+            for (h, s) in self.fir.chunks(8).zip(src.chunks(8)) {
+                for (a, (h, s)) in acc.iter_mut().zip(h.iter().zip(s)) {
+                    *a += h * s;
+                }
+            }
+            acc.iter().sum()
+        };
+        let step = self.q_step;
+        let inv = 1.0 / step as f32;
+        let quant = |v: f32| (crate::dsp::ifloor32((v * inv).clamp(-1e6, 1e6)) * step).clamp(-512, 512 - step) as i16;
+        let mut out = Vec::with_capacity((end - keep) as usize);
+        let mut last = (u64::MAX, (0i16, 0i16));
+        for m in keep..end {
+            let k = m / 2;
+            if last.0 != k {
+                let j = (k - ks) as usize;
+                let g = self.gain_lin[self.gain_at(m) as usize];
+                last = (k, (quant(g * filter(&xr, j)), quant(g * filter(&xi, j))));
+            }
+            out.push(last.1);
+        }
+        out
+    }
+
     /// Processes bus samples `[a, b)`: returns the ADC values (I, Q) of bus
     /// samples `[a - 2, b + 2)`.
     pub fn front_end(&self, tx: &TxBlock, a: u64, b: u64) -> Vec<(i16, i16)> {
+        if !self.fir.is_empty() {
+            return self.adapter_front_end(tx, a, b);
+        }
         let lo_m = a.saturating_sub(WARM + 2);
         let keep = a.saturating_sub(2);
         let end = b + 2;
@@ -673,6 +802,10 @@ impl Receiver {
     /// Group delay of the channel filter at the receiver's blanking
     /// frequency, in bus samples.
     pub fn filter_delay_bus(&self, blank_hz: f64) -> f64 {
+        if !self.fir.is_empty() {
+            // Half its length at 40 MS/s is all of it in bus samples.
+            return (self.fir.len() - 1) as f64;
+        }
         let f = (blank_hz + self.lo[0].f0) / BUS_HZ;
         self.filt.group_delay(f.abs())
     }
@@ -783,6 +916,22 @@ mod tests {
         }
         assert!((rx.r - 1.0 / 1.00004).abs() < 1e-12);
         assert!((rx.realised.lo_offset_hz - 40e-6 * 5732e6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn response_filter_follows_its_table() {
+        let table = [(0.0, 2.0), (10.0, 0.0), (20.0, -8.0)];
+        let h = response_fir(&table, 10e6);
+        let gain_db = |mhz: f64| {
+            let mid = (h.len() / 2) as f64;
+            let turn = std::f64::consts::TAU * mhz / 40.0;
+            let g: f64 = h.iter().enumerate().map(|(j, &v)| v as f64 * (turn * (j as f64 - mid)).cos()).sum();
+            20.0 * g.log10()
+        };
+        for (mhz, want) in [(0.5, 1.9), (5.0, 1.0), (10.0, 0.0), (15.0, -4.0), (18.0, -6.4)] {
+            assert!((gain_db(mhz) - want).abs() < 0.3, "{mhz} MHz: {:.2} dB", gain_db(mhz));
+        }
+        assert!(gain_db(10.0).abs() < 1e-4);
     }
 
     #[test]

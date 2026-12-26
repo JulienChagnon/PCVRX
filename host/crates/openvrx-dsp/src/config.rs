@@ -351,18 +351,34 @@ pub struct SyncConfig {
     pub relock_pulses_weak: u32,
     /// Envelope C/N (dB) under which a line counts as weak for a relock.
     pub relock_cn_db: f32,
+    /// Lines whose envelope C/N (dB, alone and averaged over a few lines) is
+    /// under this say nothing about the timing: what looks like a pulse there
+    /// is mostly noise. Taken for sharp edges, such pulses pulled the line
+    /// period off and bands of lines ran sideways in every deep fade. The
+    /// flywheel coasts over these lines, however many, and they do not count
+    /// as missing pulses.
+    pub timing_cn_db: f32,
+    /// Lines under this averaged C/N (dB) use the line period averaged over
+    /// thousands of better lines before them.
+    pub period_cn_db: f32,
     /// Flywheel timing process noise, input samples RMS per line.
     pub phase_noise: f32,
     /// Flywheel period process noise, input samples RMS per line.
     pub period_noise: f32,
     /// Level tracker process noise, IRE RMS per line (blanking).
     pub level_noise_ire: f32,
-    /// Lines with an envelope C/N (dB) under this do not move the tracked
-    /// levels: noise pulls their readings toward the middle of the band.
-    /// In a deep fade the black level rose with them and the picture went
-    /// black. Higher values cost in lighter fades, where most readings are
-    /// still good.
+    /// Lines with an envelope C/N (dB, alone and averaged over a few lines)
+    /// under this are not read for the tracked levels: noise pulls their
+    /// readings toward the middle of the band. In a deep fade the black level
+    /// rose with them and the picture went black. Until the signal is back,
+    /// black moves on as it did on the same lines of the fields before.
+    /// Higher values cost in lighter fades, where most readings are still
+    /// good.
     pub level_cn_db: f32,
+    /// Least envelope C/N (dB) within the short stretch a black or sync tip
+    /// reading is taken from, on weak lines. An echo can wipe out the one
+    /// frequency of black while the rest of the line is fine.
+    pub reading_cn_db: f32,
     /// Search window around the prediction (us).
     pub window_us: f32,
     /// Smallest gate (us) for accepting a pulse as a timing measurement; the
@@ -462,10 +478,13 @@ impl Default for SyncConfig {
             relock_pulses: 3,
             relock_pulses_weak: 12,
             relock_cn_db: 6.0,
+            timing_cn_db: -4.0,
+            period_cn_db: 6.0,
             phase_noise: 0.004,
             period_noise: 0.0005,
             level_noise_ire: 0.15,
             level_cn_db: -4.0,
+            reading_cn_db: 0.0,
             window_us: 1.6,
             gate_min_us: 0.4,
             follow_edge_us: 1.5,

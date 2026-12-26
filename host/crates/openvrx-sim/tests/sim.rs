@@ -604,3 +604,114 @@ fn presets_generate() {
         assert!(rec.rx_bytes(0).unwrap() > 0);
     }
 }
+
+/// A recording as a Wi-Fi adapter makes it: 40 MS/s beside the channel,
+/// with the events that tell the tools where the channel is.
+#[test]
+fn adapter_recording_has_its_channel_and_cn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SimConfig::preset("adapter").unwrap();
+    cfg.seconds = 0.03;
+    cfg.picture = PictureConfig::Flat { y: 0.0, u: 0.0, v: 0.0 };
+    cfg.cvbs.setup = Some(false);
+    cfg.vtx.blank_hz = -0.8e6;
+    cfg.vtx.freq_error_hz = 0.0;
+    cfg.channel.cn_db = 15.0;
+    cfg.channel.scenario = Scenario::Constant;
+    cfg.receivers[0].crystal_ppm = Some(0.0);
+    cfg.receivers[0].adapter.as_mut().unwrap().response = vec![(0.0, 0.0), (10.0, -2.0), (20.0, -8.0)];
+    let rec = gen(&cfg, dir.path(), "adapter");
+    let fs = rec.receiver(0).unwrap().sample_rate_hz;
+    assert_eq!(fs, 40e6);
+    let counts = rec.events().counts();
+    assert_eq!((counts.get("wifi_shift"), counts.get("wifi_scale")), (Some(&1), Some(&1)));
+    // The channel 10 MHz up, down to zero, then 20 MHz around it.
+    let turn = [(1.0, 0.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 1.0)];
+    let z: Vec<Complex32> = iq(&rec, 0)
+        .iter()
+        .enumerate()
+        .map(|(n, v)| v * Complex32::new(turn[n % 4].0, turn[n % 4].1))
+        .collect();
+    let taps: Vec<f32> = (-40..=40)
+        .map(|k: i32| {
+            let x = std::f32::consts::PI * k as f32;
+            let sinc = if k == 0 { 0.5 } else { (0.5 * x).sin() / x };
+            sinc * (0.54 + 0.46 * (x / 41.0).cos())
+        })
+        .collect();
+    let z: Vec<Complex32> = z.windows(81).step_by(2).map(|w| w.iter().zip(&taps).map(|(a, b)| a * b).sum()).collect();
+    let cn = cn_envelope_db(&z);
+    assert!((cn - 15.0).abs() < 0.7, "{cn:.2}");
+    // Black without setup is the blanking level: the most common frequency.
+    let mut f = smooth(&discriminate(&z, fs / 2.0), 15);
+    f.sort_by(f64::total_cmp);
+    let median = f[f.len() / 2];
+    assert!((median + 0.8e6).abs() < 30e3, "{median}");
+}
+
+/// The adapter's samples do not depend on how the work is cut up.
+#[test]
+fn adapter_recording_is_the_same_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SimConfig::preset("adapter").unwrap();
+    cfg.seconds = 0.02;
+    cfg.channel.cn_db = 6.0;
+    cfg.vtx.carrier_noise = vec![(50.0, 200.0, 40e3), (100e3, 150e3, 5e3)];
+    let read = |name: &str, threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let rec = pool.install(|| gen(&cfg, dir.path(), name));
+        std::fs::read(rec.rx_path(0).unwrap()).unwrap()
+    };
+    assert_eq!(read("one", 1), read("five", 5));
+}
+
+/// Ready-made samples: one frame per field, the last one stays.
+#[test]
+fn raw_picture_plays_one_frame_per_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.raw");
+    let mut bytes = Vec::new();
+    for level in [0i16, 1024, 2048, 4096, 8192] {
+        for _ in 0..754 * 480 {
+            for v in [level, 0, 0] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let mut cfg = base_cfg(5.0 / 59.94);
+    cfg.picture = format!("raw:{}", path.display()).parse().unwrap();
+    cfg.cvbs.start_line = Some(1);
+    let rec = gen(&cfg, dir.path(), "raw");
+    // Truth is composite in IRE, sample by sample: the middle of each field.
+    let truth = rec.truth().unwrap().read_all().unwrap();
+    let fs = rec.receiver(0).unwrap().sample_rate_hz;
+    // The recording starts one video frame, two fields, into the picture.
+    for (k, level) in [0.25f32, 0.5, 1.0, 1.0].iter().enumerate() {
+        let at = ((k as f64 + 0.5) / 59.94 * fs) as usize;
+        let mut v: Vec<f32> = truth[at..at + 9000].iter().map(|&x| x as f32).collect();
+        v.sort_by(f32::total_cmp);
+        let (got, want) = (v[v.len() * 6 / 10], 7.5 + 92.5 * level);
+        assert!((got - want).abs() < 1.0, "field {k}: {got} IRE instead of {want}");
+    }
+    // Half a frame is an error, not a picture.
+    std::fs::write(&path, &bytes[..bytes.len() - 1000]).unwrap();
+    assert!(generate(&cfg, &dir.path().join("short")).is_err());
+}
+
+#[test]
+fn bad_adapter_burst_and_ripple_settings_are_refused() {
+    let ok = SimConfig::preset("adapter").unwrap();
+    assert!(ok.validate().is_ok());
+    let refused = |change: fn(&mut SimConfig)| {
+        let mut c = ok.clone();
+        change(&mut c);
+        assert!(c.validate().is_err());
+    };
+    refused(|c| c.receivers[0].divider = 9);
+    refused(|c| c.receivers[0].preset = LanePreset::I7Q7);
+    refused(|c| c.receivers[0].adapter.as_mut().unwrap().response = vec![(5.0, 0.0), (1.0, 0.0)]);
+    refused(|c| c.vtx.carrier_noise = vec![(100.0, 50.0, 1e3)]);
+    refused(|c| c.vtx.carrier_noise = vec![(0.0, 1e6, 1e3)]);
+    refused(|c| c.cvbs.burst = Some((20.0, 5.3, 40.0)));
+}

@@ -157,11 +157,115 @@ fn moved_to(hist: &VecDeque<(Option<f64>, bool)>, (few, votes): (usize, usize), 
     (hi - lo < spread).then_some(newest)
 }
 
+/// Whether the off-grid pulses of `hist` (as in `moved_to`) walk by `walk`
+/// per line of length `p`: those of a camera whose lines are that much
+/// longer. They never stay in one place long enough to have moved there, and
+/// now and then one passes through the gate and looks like a found line.
+fn walks(hist: &VecDeque<(Option<f64>, bool)>, votes: usize, walk: f64, p: f64, spread: f64) -> bool {
+    let Some(newest) = hist.back().and_then(|h| h.0) else { return false };
+    let fits = |&(k, h): &(usize, &(Option<f64>, bool))| {
+        h.0.is_some_and(|x| {
+            let d = (x - (newest - walk * k as f64)) / p;
+            (d - d.round()).abs() * p < 0.5 * spread
+        })
+    };
+    hist.iter().rev().enumerate().filter(fits).count() >= votes
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Slots {
     line: u64,
     s0: PulseKind,
     s1: PulseKind,
+}
+
+/// A level reading this much (dB) above `SyncConfig::reading_cn_db` is as good
+/// as the tracked noise level says, even where the line around it is lost.
+const READING_GOOD_DB: f32 = 5.0;
+
+/// Weight of a new line in the smoothed C/N.
+const CN_AVG_ALPHA: f32 = 0.25;
+/// The same for the slow average.
+const CN_SLOW_ALPHA: f32 = 0.01;
+
+/// The source's line period, averaged over thousands of good lines.
+#[derive(Copy, Clone, Debug, Default)]
+struct LongPeriod {
+    mean: f64,
+    /// Mean square of the distance from it.
+    var: f64,
+    n: f64,
+}
+
+impl LongPeriod {
+    /// About a quarter of a second.
+    const LINES: f64 = 4000.0;
+    /// Lines before it is used.
+    const LEAST: f64 = 400.0;
+    /// Largest RMS wander, as a share of the period, of a source that runs on a
+    /// crystal. Those measured stay under 3e-6.
+    const WANDER: f64 = 1e-5;
+
+    fn add(&mut self, p: f64) {
+        self.n = (self.n + 1.0).min(Self::LINES);
+        let d = p - self.mean;
+        self.mean += d / self.n;
+        if self.n > 1.0 {
+            self.var += (d * d - self.var) / self.n;
+        }
+    }
+
+    /// The average, if the source keeps to it.
+    fn steady(&self) -> Option<f64> {
+        (self.n >= Self::LEAST && self.var < (Self::WANDER * self.mean).powi(2)).then_some(self.mean)
+    }
+}
+
+/// How a tracked level (black, sync tip) moves from line to line within a
+/// field. The coupling of an FPV camera or transmitter lets it swing by ten
+/// IRE and more, nearly the same way in every field, as long as the scene is.
+#[derive(Clone, Debug, Default)]
+struct Sway {
+    d: Vec<f64>,
+    sum: f64,
+    /// How far the level stays behind its readings on each line of a strong
+    /// signal. Weak lines must stay behind as far: closer to the readings, a
+    /// picture got brighter or darker each time the signal turned weak.
+    behind: Vec<f64>,
+}
+
+impl Sway {
+    /// Weight of the newest field.
+    const ALPHA: f64 = 0.3;
+    /// Smoothed C/N of the lines it is learned from.
+    const LEAST_CN_DB: f32 = 0.0;
+    /// Lines after a fade in which the level still catches up.
+    const SETTLE: u32 = 20;
+
+    fn learn(&mut self, line: usize, d: f64) {
+        if self.d.len() <= line {
+            self.d.resize(line + 1, 0.0);
+        }
+        let c = Self::ALPHA * (d - self.d[line]);
+        self.d[line] += c;
+        self.sum += c;
+    }
+
+    fn learn_behind(&mut self, line: usize, left: f64) {
+        if self.behind.len() <= line {
+            self.behind.resize(line + 1, 0.0);
+        }
+        self.behind[line] += Self::ALPHA * (left - self.behind[line]);
+    }
+
+    fn behind(&self, line: usize) -> f64 {
+        self.behind.get(line).copied().unwrap_or(0.0)
+    }
+
+    /// The move on `line`, without the drift from field to field.
+    fn step(&self, line: usize) -> f64 {
+        self.d.get(line).map_or(0.0, |d| d - self.sum / self.d.len() as f64)
+    }
 }
 
 /// The time-base corrector.
@@ -214,6 +318,8 @@ pub struct Tbc {
     p: f64,
     cov: [f64; 3],
     misses: u32,
+    /// Those of them that were strong enough to show a pulse.
+    missed_strong: u32,
     slot0: PulseKind,
     /// Off-grid pulse of the last lines and whether the line was strong.
     relock_hist: VecDeque<(Option<f64>, bool)>,
@@ -242,6 +348,22 @@ pub struct Tbc {
     notch443: Notch443,
     /// Standard deviation of the last timing innovation (input samples).
     innov_sd: f64,
+    /// Envelope C/N (dB) smoothed over a few lines.
+    cn_avg: f32,
+    /// The lower of that and the line's own.
+    cn_low: f32,
+    /// Smoothed C/N of the lines the tracked noise level comes from.
+    noise_cn: f32,
+    /// C/N smoothed over about a hundred lines: what the signal is like
+    /// outside a short fade.
+    cn_slow: f32,
+    long_p: LongPeriod,
+    sway_blank: Sway,
+    sway_tip: Sway,
+    /// Lines in a row good enough to learn them from.
+    good_run: u32,
+    /// Whether the line now due could show its pulse at 0H (`slot0`).
+    slot0_timed: bool,
     /// Consecutive flywheeled lines up to and including the current one
     /// (0 after a measured line), for the TORN type bit.
     fly_run: u32,
@@ -303,24 +425,33 @@ dispatch! {
     }
 }
 
-/// First index with `s[k] < t` (`below`) or `s[k] > t`, scanning in
-/// vectorisable chunks.
-fn first_cross(s: &[f32], t: f32, below: bool) -> Option<usize> {
-    const C: usize = 32;
-    let mut base = 0;
-    for c in s.chunks(C) {
-        let hit = if below {
-            c.iter().fold(false, |a, &v| a | (v < t))
-        } else {
-            c.iter().fold(false, |a, &v| a | (v > t))
-        };
-        if hit {
-            let o = if below { c.iter().position(|&v| v < t) } else { c.iter().position(|&v| v > t) };
-            return o.map(|o| base + o);
+dispatch! {
+    /// First index with `s[k] < t` (`below`) or `s[k] > t`, scanning in
+    /// vectorisable chunks.
+    fn first_cross(s: &[f32], t: f32, below: bool) -> Option<usize> {
+        const C: usize = 32;
+        let mut base = 0;
+        for c in s.chunks(C) {
+            let hit = if below {
+                c.iter().fold(false, |a, &v| a | (v < t))
+            } else {
+                c.iter().fold(false, |a, &v| a | (v > t))
+            };
+            if hit {
+                let o = if below { c.iter().position(|&v| v < t) } else { c.iter().position(|&v| v > t) };
+                return o.map(|o| base + o);
+            }
+            base += c.len();
         }
-        base += c.len();
+        None
     }
-    None
+}
+
+dispatch! {
+    /// How many samples are below `t`.
+    fn count_below(x: &[f32], t: f32) -> u32 {
+        x.iter().map(|&v| (v < t) as u32).sum()
+    }
 }
 
 /// Damage at grid positions `t0 + k * step` (local indices): the worse of
@@ -453,35 +584,73 @@ fn grade_hp(
     } else {
         samples
     };
-    let t2 = thr * thr;
-    let c2 = click_thr * click_thr;
     let mut d = vec![0.0f32; n];
-    for k in 0..n {
-        // The window always holds four samples: it slides at the line ends
-        // instead of clamping, so a period-4 subcarrier has the same box mean
-        // (the DC) at every sample and the comb nulls it line-wide.
-        let a = k.saturating_sub(2).min(n.saturating_sub(4));
-        let b = (a + 4).min(n);
-        let m = src[a..b].iter().sum::<f32>() / (b - a) as f32;
-        d[k] = src[k] - m;
+    box_residual(src, 4, 2, &mut d);
+    // The comb reference d[k - 4] has no sample before the line starts:
+    // mirror it from the other end of the line, or drop it on lines too
+    // short to hold the delay.
+    let head = n.min(4);
+    let mut start = [0.0f32; 4];
+    for (k, r) in start[..head].iter_mut().enumerate() {
+        *r = d[k] - d.get(k + 4).copied().unwrap_or(0.0);
     }
-    for k in 0..n {
-        // The comb reference d[k - 4] has no sample before the line starts:
-        // mirror it from the other end of the line, or drop it on lines too
-        // short to hold the delay.
-        let prev = if k >= 4 {
-            d[k - 4]
-        } else if k + 4 < n {
-            d[k + 4]
-        } else {
-            0.0
+    raise(&mut dmg[..head], &start[..head], &[], thr, click_thr);
+    raise(&mut dmg[head..], &d[head..], &d[..n - head], thr, click_thr);
+}
+
+dispatch! {
+    /// `out[k]` = `x[k]` minus the mean of the `len` samples (3 or 4) from
+    /// `x[k - back]` on. The window slides at the line ends instead of
+    /// clamping, so it always holds `len` samples: a period-4 subcarrier then
+    /// has the same box mean (the DC) at every sample and the comb of
+    /// `grade_hp` nulls it line-wide.
+    fn box_residual(x: &[f32], len: usize, back: usize, out: &mut [f32]) {
+        let n = x.len();
+        let at = |k: usize| {
+            let a = k.saturating_sub(back).min(n.saturating_sub(len));
+            let b = (a + len).min(n);
+            x[k] - x[a..b].iter().sum::<f32>() / (b - a) as f32
         };
-        let r = d[k] - prev;
-        let r2 = r * r;
-        if click_thr > 0.0 && r2 > c2 {
-            dmg[k] = dmg[k].max(damage::CLICK);
-        } else if r2 > t2 {
-            dmg[k] = dmg[k].max(damage::NOISY);
+        // Whole windows, then the ends.
+        let m = (n + 1).saturating_sub(len);
+        if m > 0 {
+            let (a, b, c, d) = (&x[..m], &x[1..1 + m], &x[2..2 + m], &x[len - 1..len - 1 + m]);
+            let (mid, o) = (&x[back..back + m], &mut out[back..back + m]);
+            if len == 4 {
+                for k in 0..m {
+                    o[k] = mid[k] - (a[k] + b[k] + c[k] + d[k]) / 4.0;
+                }
+            } else {
+                for k in 0..m {
+                    o[k] = mid[k] - (a[k] + b[k] + c[k]) / 3.0;
+                }
+            }
+        }
+        for k in (0..back.min(n)).chain((back + m).min(n)..n) {
+            out[k] = at(k);
+        }
+    }
+}
+
+dispatch! {
+    /// Raises the damage where |x - y| (or |x|, `y` empty) is over `thr` to
+    /// at least `NOISY`, over `click_thr` (when > 0) to at least `CLICK`.
+    fn raise(dmg: &mut [u8], x: &[f32], y: &[f32], thr: f32, click_thr: f32) {
+        let t2 = thr * thr;
+        let c2 = if click_thr > 0.0 { click_thr * click_thr } else { f32::INFINITY };
+        let grade = |d: &mut u8, r: f32| {
+            let r2 = r * r;
+            let noisy = if r2 > t2 { damage::NOISY } else { 0 };
+            *d = (*d).max(if r2 > c2 { damage::CLICK } else { noisy });
+        };
+        if y.is_empty() {
+            for (d, &x) in dmg.iter_mut().zip(x) {
+                grade(d, x);
+            }
+        } else {
+            for ((d, &x), &y) in dmg.iter_mut().zip(x).zip(y) {
+                grade(d, x - y);
+            }
         }
     }
 }
@@ -495,23 +664,9 @@ fn grade_hp(
 /// grade it keeps no comb, so a saturated subcarrier passes: the threshold is
 /// what separates noise from picture.
 fn grade_fm(dmg: &mut [u8], samples: &[f32], thr: f32, click_thr: f32) {
-    let n = samples.len();
-    let t2 = thr * thr;
-    let c2 = click_thr * click_thr;
-    for k in 0..n {
-        // The window always holds three samples: it slides at the line ends
-        // instead of clamping.
-        let a = k.saturating_sub(1).min(n.saturating_sub(3));
-        let b = (a + 3).min(n);
-        let s = samples[a..b].iter().sum::<f32>() / (b - a) as f32;
-        let r = samples[k] - s;
-        let r2 = r * r;
-        if click_thr > 0.0 && r2 > c2 {
-            dmg[k] = dmg[k].max(damage::CLICK);
-        } else if r2 > t2 {
-            dmg[k] = dmg[k].max(damage::NOISY);
-        }
-    }
+    let mut r = vec![0.0f32; samples.len()];
+    box_residual(samples, 3, 1, &mut r);
+    raise(dmg, &r, &[], thr, click_thr);
 }
 
 impl Tbc {
@@ -569,6 +724,7 @@ impl Tbc {
             p: 0.0,
             cov: [0.0; 3],
             misses: 0,
+            missed_strong: 0,
             slot0: PulseKind::H,
             relock_hist: VecDeque::new(),
             expect_jump: false,
@@ -590,6 +746,15 @@ impl Tbc {
             scratch: Vec::new(),
             notch443: Notch443::new(),
             innov_sd: 1.0,
+            cn_avg: 0.0,
+            cn_low: 0.0,
+            noise_cn: 0.0,
+            cn_slow: 0.0,
+            long_p: LongPeriod::default(),
+            sway_blank: Sway::default(),
+            sway_tip: Sway::default(),
+            good_run: 0,
+            slot0_timed: true,
             fly_run: 0,
             vprof: Vec::new(),
             vprof_frames: 0,
@@ -627,6 +792,12 @@ impl Tbc {
         } else {
             LockState::Locked
         }
+    }
+
+    /// Whether the tracked levels still stand for the signal: also while a
+    /// fade hides the pulses, but not when a strong signal has none.
+    pub fn levels_hold(&self) -> bool {
+        self.ever_locked && !self.searching && self.missed_strong <= 8
     }
 
     /// Sign applied to stored video (polarity).
@@ -1139,6 +1310,7 @@ impl Tbc {
             self.report.relocks += 1;
         } else {
             self.t = t;
+            self.long_p = LongPeriod::default();
             self.cut_off = 0.0;
             self.line_n = 0;
             self.vsync_checked_upto = 0;
@@ -1147,6 +1319,12 @@ impl Tbc {
             self.lines_since_lock = 0;
             self.slots.clear();
             self.last_vsync = None;
+        }
+        if self.std.is_some_and(|s| s != std) {
+            // Another camera: what the last one taught is of no use.
+            self.long_p = LongPeriod::default();
+            self.sway_blank = Sway::default();
+            self.sway_tip = Sway::default();
         }
         if self.std != Some(std) {
             self.field_known = false;
@@ -1157,6 +1335,7 @@ impl Tbc {
         self.p = period;
         self.cov = [0.05, 0.0, 1e-4];
         self.misses = 0;
+        self.missed_strong = 0;
         self.slot0 = PulseKind::H;
         self.searching = false;
         self.ever_locked = true;
@@ -1369,8 +1548,23 @@ impl Tbc {
         let mut outlier_at = None;
         // Measured edge of the next line and its sigma (accepted or not).
         let mut edge = None;
-        if let Some(pu) = found {
-            if let Some((m, sig)) = self.fine_edge(pu.start) {
+        // Whether a pulse found here means anything. In a deep fade noise makes
+        // them, and with the noise level of better lines they pass for sharp
+        // edges. The reading of one line scatters, hence also the average.
+        let cn = self.line_cn(t_start, pred + self.us(5.0)).unwrap_or(-10.0);
+        self.cn_avg += CN_AVG_ALPHA * (cn - self.cn_avg);
+        self.cn_slow += CN_SLOW_ALPHA * (cn - self.cn_slow);
+        self.cn_low = self.cn_avg.min(cn);
+        let timed = !self.has_mag || self.cn_low >= self.cfg.timing_cn_db;
+        // The first lines of a fade are noisier than the tracked noise level
+        // says: one edge taken for a precise one there shifts all of the fade.
+        let coarser = if self.has_mag && self.cn_low < self.cfg.period_cn_db {
+            10f64.powf((self.noise_cn - self.cn_low).max(0.0) as f64 / 20.0)
+        } else {
+            1.0
+        };
+        if let Some(pu) = found.filter(|_| timed) {
+            if let Some((m, sig)) = self.fine_edge(pu.start).map(|(m, sig)| (m, sig * coarser)) {
                 edge = Some((m, sig));
                 let r = sig * sig;
                 let s = pa + r;
@@ -1395,21 +1589,36 @@ impl Tbc {
             self.t = pred;
             self.cov = [pa, pb, pc];
             self.misses += 1;
+            self.missed_strong += timed as u32;
             self.report.coasted_lines += 1;
         } else {
             self.misses = 0;
+            self.missed_strong = 0;
             if self.searching && !self.relevel {
                 self.searching = false;
             }
         }
         let pn = self.nominal_period(std);
         self.p = self.p.clamp(pn * 0.995, pn * 1.005);
+        // A weak line's edge says little about the period, and the picture runs
+        // sideways with every error of it: a few parts in a million are a
+        // pixel after some hundred lines. The crystal behind it does not move
+        // in a fade, so weak lines keep the average of the good ones.
+        if self.has_mag && self.cn_avg < self.cfg.period_cn_db {
+            if let Some(p) = self.long_p.steady() {
+                self.p = p;
+                self.cov[1] = 0.0;
+                self.cov[2] = 0.0;
+            }
+        } else if self.has_mag && measured.is_some() {
+            self.long_p.add(self.p);
+        }
         // The next line is cut from its own edge if that edge is precise and
         // near the flywheel; the flywheel (t, p) is not moved by this. A jump
         // below resets it.
         // Carrier present around the edge: in a dropout the tracked noise
         // level is stale, so a noise pulse would look like a precise edge.
-        if self.cfg.follow_edge_us > 0.0 && !self.searching && self.line_strong(t_start, pred + self.us(5.0)) {
+        if self.cfg.follow_edge_us > 0.0 && !self.searching && cn >= self.cfg.blind_cn_db {
             if let Some((m, sig)) = edge {
                 let off = m - self.t;
                 // Dead zone: an offset within edge noise (k innovation sd) is
@@ -1446,7 +1655,7 @@ impl Tbc {
             // out, without colour).
             .or(outlier_at.map(|m| m - t_start));
         let missing = measured.is_none() || outlier;
-        let off = off.filter(|_| missing);
+        let off = off.filter(|_| missing && timed);
         let strong = off.is_some()
             && (!self.has_mag || self.line_above(t_start, t_start + self.p, self.cfg.relock_cn_db));
         self.relock_hist.push_back((off, strong));
@@ -1463,16 +1672,38 @@ impl Tbc {
         if let Some(jt) = self.t_jump.take() {
             jump_to = Some(jt);
         }
+        // A camera of the other standard: only a search changes that. It
+        // measures the levels anew as well, so that a line which passes for a
+        // found one does not end it.
+        if jump_to.is_none() && !self.searching && self.std_override.is_none() {
+            let there = |&s: &VideoStandard| {
+                s != std && walks(&self.relock_hist, votes, self.nominal_period(s) - self.p, self.p, self.us(0.5))
+            };
+            if VideoStandard::ALL.iter().any(there) {
+                self.relock_hist.clear();
+                self.relevel = true;
+                self.searching = true;
+            }
+        }
         let mut relock = std::mem::take(&mut self.relock_flag);
         let mut line_end = self.t;
         if let Some(jt) = jump_to {
             line_end = t_start + self.p;
+            // Lines in another place may be those of another camera, which has
+            // a line rate of its own. Held to the old one, its weak lines ran
+            // out of the gate again and again. (Most relocks after a fade only
+            // measure the levels again and find the lines where they were.)
+            let moved = (jt - pred) / self.p;
+            if (moved - moved.round()).abs() * self.p > self.us(self.cfg.gate_min_us as f64) {
+                self.long_p = LongPeriod::default();
+            }
             self.t = jt;
             self.cut_off = 0.0;
             self.cov = [0.05, 0.0, self.cov[2].max(1e-4)];
             self.relock_hist.clear();
             self.expect_jump = false;
             self.misses = 0;
+            self.missed_strong = 0;
             if !relock {
                 self.report.relocks += 1;
             }
@@ -1480,7 +1711,7 @@ impl Tbc {
             // The half-line pattern restarts after a jump.
             self.slots.clear();
         }
-        if self.misses > self.cfg.coast_lines {
+        if self.missed_strong > self.cfg.coast_lines {
             self.searching = true;
         }
         // Collapsed levels (after fades and clipping): tip and blank pulled
@@ -1523,10 +1754,12 @@ impl Tbc {
         }
         // Emit the line [t_start, line_end).
         let lpf_frame = par.lines_per_frame;
+        // Noise can also pass for a vertical sync: the picture then jumped up or down.
+        let slot0_timed = std::mem::replace(&mut self.slot0_timed, timed);
         self.slots.push_back(Slots {
             line: self.line_n,
-            s0: slot0_this,
-            s1,
+            s0: if slot0_timed { slot0_this } else { PulseKind::None },
+            s1: if timed { s1 } else { PulseKind::None },
         });
         while self.slots.len() > 24 {
             self.slots.pop_front();
@@ -1585,7 +1818,7 @@ impl Tbc {
             return;
         }
         let x = &self.s[lo as usize..hi as usize];
-        let below = x.iter().filter(|&&v| v < self.thr).count() as f32 / x.len() as f32;
+        let below = count_below(x, self.thr) as f32 / x.len() as f32;
         let i = (fl as usize - 1) % lpf;
         let w = if self.vprof_frames == 0 { 1.0 } else { VPROF_ALPHA };
         self.vprof[i] += w * (below - self.vprof[i]);
@@ -1666,7 +1899,22 @@ impl Tbc {
         if vs_line_guess < self.vsync_checked_upto {
             return;
         }
+        // Frame line of the line being emitted (self.line_n) when the broad
+        // pulses start at half line `s`.
+        let lpf = par.lines_per_frame as u64;
+        let place = |s: i64| {
+            let parity = if s % 2 == 0 { FieldParity::First } else { FieldParity::Second };
+            let vline = first_line + (s / 2) as u64;
+            let vframe: u64 = match (std, parity) {
+                (VideoStandard::Ntsc, FieldParity::First) => 4,
+                (VideoStandard::Ntsc, FieldParity::Second) => 266,
+                (VideoStandard::Pal, FieldParity::First) => 1,
+                (VideoStandard::Pal, FieldParity::Second) => 313,
+            };
+            (vline, ((vframe - 1 + (self.line_n - vline)) % lpf) as u16 + 1)
+        };
         let mut best = (i64::MIN, 0i64);
+        let mut counted = None;
         for s in (b1 - nb + 1)..=b0 {
             let mut score = 0i64;
             for j in (s - ne).max(0)..(s + nb + ne).min(seq.len() as i64) {
@@ -1680,23 +1928,22 @@ impl Tbc {
             if score > best.0 {
                 best = (score, s);
             }
+            if self.field_known && s >= 0 && place(s).1 == self.frame_line {
+                counted = Some((score, s));
+            }
         }
         if best.0 < (nb + ne) / 2 {
             return;
         }
-        let s = best.1;
-        let parity = if s % 2 == 0 { FieldParity::First } else { FieldParity::Second };
-        let vline = first_line + (s / 2) as u64;
+        // Half a line off costs a vertical sync seen in full four points. A
+        // fade leaves only a part of it, which fits at several places: then
+        // the lines counted since the last one decide. The picture changed
+        // fields or moved by a line for one field.
+        if let Some(c) = counted.filter(|c| best.0 - c.0 < 4) {
+            best = c;
+        }
+        let (vline, fl) = place(best.1);
         self.vsync_checked_upto = vline + 4;
-        let vframe: u16 = match (std, parity) {
-            (VideoStandard::Ntsc, FieldParity::First) => 4,
-            (VideoStandard::Ntsc, FieldParity::Second) => 266,
-            (VideoStandard::Pal, FieldParity::First) => 1,
-            (VideoStandard::Pal, FieldParity::Second) => 313,
-        };
-        // Frame line of the line currently being emitted (self.line_n).
-        let lpf = par.lines_per_frame as u64;
-        let fl = ((vframe as u64 - 1 + (self.line_n - vline)) % lpf) as u16 + 1;
         if let Some(prev) = self.last_vsync {
             let d = vline - prev;
             if whole_fields(d, par.lines_per_field) {
@@ -1838,13 +2085,25 @@ impl Tbc {
         // readings would pull the blanking level toward the picture. On a picture line blanking is
         // measured on the back porch, as for the horizontal pulse it is (make_line runs only once the
         // field is known).
-        let kind_lv = {
-            let parity = if frame_line <= par.lines_per_field[0] { FieldParity::First } else { FieldParity::Second };
-            let fl = (frame_line - par.field_first_frame_line(parity)) as usize;
-            let first = par.first_active_field_line(parity);
-            let picture = fl >= first && fl < first + par.active_lines_per_field as usize;
-            if kind0 == PulseKind::Eq && picture { PulseKind::H } else { kind0 }
-        };
+        let parity = if frame_line <= par.lines_per_field[0] { FieldParity::First } else { FieldParity::Second };
+        let field_line = (frame_line - par.field_first_frame_line(parity)) as usize;
+        let first_act = par.first_active_field_line(parity);
+        let picture = field_line >= first_act && field_line < first_act + par.active_lines_per_field as usize;
+        // A weak line often shows no pulse because the slicer goes by the same levels: left unread, the
+        // error kept itself alive. The flywheel knows where the pulse belongs.
+        let faint = self.has_mag && self.cn_avg < self.cfg.period_cn_db;
+        let kind0_lv =
+            if faint && picture && kind0 == PulseKind::None && self.levels_hold() { PulseKind::H } else { kind0 };
+        let kind_lv = if kind0_lv == PulseKind::Eq && picture { PulseKind::H } else { kind0_lv };
+        let (blank_was, tip_was) = (self.lv.blank.x, self.lv.tip.x);
+        // How far behind the readings the levels belong on this line.
+        let (mut blank_behind, mut tip_behind) = (0.0, 0.0);
+        if faint {
+            self.lv.blank.x += self.sway_blank.step(field_line);
+            self.lv.tip.x += self.sway_tip.step(field_line);
+            (blank_behind, tip_behind) = (self.sway_blank.behind(field_line), self.sway_tip.behind(field_line));
+        }
+        let (mut blank_left, mut tip_left) = (None, None);
         let (bw0, bw1) = match kind_lv {
             PulseKind::Eq => (self.us(par.eq_pulse_us + 0.6), self.us(0.5 * 1e6 / par.line_hz - 1.6)),
             _ => self.blank_window(par),
@@ -1852,9 +2111,33 @@ impl Tbc {
         let mut noise_meas = Vec::new();
         // Noise pulls the mean of an FM discriminator toward the middle of the band, the same way on every
         // line: a smaller weight would only slow the drift, so readings of weak lines are left out. With
-        // them a fade dragged the black level up and the picture went black.
-        let weak = self.has_mag && !self.line_above(t0, t1, self.cfg.level_cn_db);
-        if !weak && matches!(kind_lv, PulseKind::H | PulseKind::Eq) {
+        // them a fade dragged the black level up and the picture went black. The C/N reading of a single
+        // line scatters by several dB there, so that alone lets far weaker lines through.
+        let weak = self.has_mag && self.cn_low < self.cfg.level_cn_db;
+        // How far a reading over [a, b) can be trusted: a factor on its noise, None to leave it out. An
+        // echo can wipe out a narrow band only, and each brightness is a frequency of its own. The porch
+        // then reads far too bright on a line whose tip and picture are fine, or the other way round, and
+        // the line's C/N does not show it. The carrier within the reading itself does.
+        let trust = |a: f64, b: f64| {
+            if !faint {
+                return (!weak).then_some(1.0);
+            }
+            let cn = self.line_cn(a, b).unwrap_or(-10.0);
+            let sure = self.cfg.reading_cn_db + READING_GOOD_DB;
+            // On a signal that is always this weak, the noise level knows already.
+            let good = sure.min(self.cn_slow);
+            let least = if weak { sure } else { good - READING_GOOD_DB };
+            (cn >= least).then(|| 10f64.powf((good - cn).max(0.0) as f64 / 10.0))
+        };
+        let blank_trust =
+            trust(t0 + bw0, t0 + bw1).filter(|_| matches!(kind_lv, PulseKind::H | PulseKind::Eq));
+        // The tip keeps the pulse's own class: a pulse that looked like Eq on a picture line was likely
+        // cut short or hit by a click at its tip, so its tip reading would pull the depth in.
+        let tip_us = if kind0_lv == PulseKind::Broad { par.broad_pulse_us } else { par.hsync_us };
+        let (tw0, tw1) = (self.us(0.2 * tip_us), self.us(0.8 * tip_us));
+        let tip_trust =
+            trust(t0 + tw0, t0 + tw1).filter(|_| matches!(kind0_lv, PulseKind::H | PulseKind::Broad));
+        if let Some(k) = blank_trust {
             if let Some((m, var, n)) = self.mean_range(t0 + bw0, t0 + bw1) {
                 // An H window holds the burst: its spread is not noise.
                 let var = if kind_lv == PulseKind::H {
@@ -1862,11 +2145,12 @@ impl Tbc {
                 } else {
                     var
                 };
-                let r = (self.lv.noise.powi(2)).max(var) / neff(n);
+                let r = k * (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
                 let before = self.lv.blank.x;
-                if self.lv.blank.update(m, r, q_b, gate) {
+                if self.lv.blank.update(m - blank_behind, r, q_b, gate) {
                     noise_meas.push(var);
+                    blank_left = Some(m - self.lv.blank.x);
                     // A shift of the whole signal (the camera's coupling, the carrier) moves the tip as
                     // well. Left behind, the tip soon fails its own gate, and the depth, which sets the
                     // gain, stays wrong by a quarter for dozens of lines.
@@ -1874,21 +2158,35 @@ impl Tbc {
                 }
             }
         }
-        // The tip keeps the pulse's own class: a pulse that looked like Eq on a picture line was likely
-        // cut short or hit by a click at its tip, so its tip reading would pull the depth in.
-        if !weak && matches!(kind0, PulseKind::H | PulseKind::Broad) {
-            let w = if kind0 == PulseKind::H { par.hsync_us } else { par.broad_pulse_us };
-            if let Some((m, var, n)) = self.mean_range(t0 + self.us(0.2 * w), t0 + self.us(0.8 * w)) {
-                let r = (self.lv.noise.powi(2)).max(var) / neff(n);
+        if let Some(k) = tip_trust {
+            if let Some((m, var, n)) = self.mean_range(t0 + tw0, t0 + tw1) {
+                let r = k * (self.lv.noise.powi(2)).max(var) / neff(n);
                 let gate = 0.15 * (self.lv.blank.x - self.lv.tip.x);
-                if self.lv.tip.update(m, r, 0.25 * q_b, gate) {
+                if self.lv.tip.update(m - tip_behind, r, 0.25 * q_b, gate) {
                     noise_meas.push(var);
+                    tip_left = Some(m - self.lv.tip.x);
                 }
+            }
+        }
+        self.good_run = if relock || self.cn_avg < Sway::LEAST_CN_DB { 0 } else { self.good_run.saturating_add(1) };
+        if self.good_run > Sway::SETTLE {
+            // Not from the line that only the longer field has: the moves end at zero over the lines
+            // learned, and one more in every second field adds up as long as nothing is read.
+            if field_line < par.lines_per_field[0].min(par.lines_per_field[1]) as usize {
+                self.sway_blank.learn(field_line, self.lv.blank.x - blank_was);
+                self.sway_tip.learn(field_line, self.lv.tip.x - tip_was);
+            }
+            if let Some(d) = blank_left.filter(|_| !faint) {
+                self.sway_blank.learn_behind(field_line, d);
+            }
+            if let Some(d) = tip_left.filter(|_| !faint) {
+                self.sway_tip.learn_behind(field_line, d);
             }
         }
         if !noise_meas.is_empty() {
             let v = noise_meas.iter().sum::<f64>() / noise_meas.len() as f64;
             self.lv.noise += 0.1 * (v.sqrt() - self.lv.noise);
+            self.noise_cn += 0.1 * (self.cn_avg - self.noise_cn);
         }
         let blank = self.lv.blank.x;
         let depth = (self.lv.blank.x - self.lv.tip.x).max(1.0);
@@ -1941,7 +2239,7 @@ impl Tbc {
         } else {
             let (acc, fade_hit) = self.grade_segments(&mut dmg, lo, hi, t0 - base, step);
             let clipped = self.clip[lo..hi].iter().fold(0u8, |a, &c| a | c) != 0;
-            let silent = !self.env[lo..hi].iter().fold(false, |a, &e| a | (e != 0.0));
+            let silent = self.env[lo..hi].iter().all(|&e| e == 0.0);
             (acc, clipped, silent, fade_hit)
         };
         let ratio = acc.ratio();
@@ -1973,14 +2271,7 @@ impl Tbc {
         if self.lost.iter().any(|&(s, e)| s < b && e > a) || dmg.contains(&damage::LOST) {
             flags.insert(LineFlags::SAMPLES_LOST);
         }
-        let parity = if frame_line <= par.lines_per_field[0] {
-            FieldParity::First
-        } else {
-            FieldParity::Second
-        };
-        let field_line = (frame_line - par.field_first_frame_line(parity)) as usize;
-        let first_act = par.first_active_field_line(parity);
-        if field_line < first_act || field_line >= first_act + par.active_lines_per_field as usize {
+        if !picture {
             flags.insert(LineFlags::VBI);
         }
 
@@ -2091,10 +2382,7 @@ impl Tbc {
                     }
                     self.chroma_key = Some(key);
                 }
-                let first = par.first_active_field_line(parity);
-                let picture = self.chroma_gate.update(cn_db).is_some()
-                    && !no_carrier
-                    && (first..first + par.active_lines_per_field as usize).contains(&(field_line as usize));
+                let picture = self.chroma_gate.update(cn_db).is_some() && !no_carrier && picture;
                 let range = if picture { 0..spl } else { par.burst_range() };
                 let mut row = vec![0.0; range.len()];
                 if !all_lost {
@@ -2106,8 +2394,6 @@ impl Tbc {
                 row
             }),
             weak_colour: {
-                let first = par.first_active_field_line(parity);
-                let picture = (first..first + par.active_lines_per_field as usize).contains(&field_line);
                 if all_lost || flags.contains(LineFlags::VBI) { None } else { self.weak_colour(par, t0, step, picture) }
             },
             damage: dmg,
@@ -2224,6 +2510,52 @@ mod fade_tests {
         let env = env_line(&[15]);
         let one = &env[..SEG];
         assert!(grades(one, 6.0, true, 0).iter().all(|&g| g == 0));
+    }
+}
+
+#[cfg(test)]
+mod field_count_tests {
+    use super::{PulseKind, Slots, Tbc};
+    use crate::config::SyncConfig;
+    use openvrx_core::VideoStandard;
+
+    /// Frame line after matching the half lines around the vertical sync of
+    /// lines 4 to 6, those from line 1 on that are in `hidden` unseen, with the
+    /// count at `counted` where line 16 is due.
+    fn matched(hidden: &[usize], counted: u16) -> u16 {
+        let mut t = Tbc::new(&SyncConfig::default(), 13.5e6, None, false, 16, 512, 5.0e6);
+        let kind = |half: usize| match half {
+            _ if hidden.contains(&half) => PulseKind::None,
+            6..=11 => PulseKind::Broad,
+            0..=17 => PulseKind::Eq,
+            _ if half % 2 == 0 => PulseKind::H,
+            _ => PulseKind::None,
+        };
+        t.slots.extend((0..15).map(|k| Slots { line: 1000 + k as u64, s0: kind(2 * k), s1: kind(2 * k + 1) }));
+        t.line_n = 1015;
+        (t.field_known, t.frame_line) = (true, counted);
+        t.field_detect(VideoStandard::Ntsc);
+        t.frame_line
+    }
+
+    /// The part of a vertical sync that a fade leaves can fit at several
+    /// places: the count since the last one decides, so the picture does not
+    /// jump for a field.
+    #[test]
+    fn a_vertical_sync_seen_in_part_keeps_the_count() {
+        // Without the count these fit as well half a line and a line earlier.
+        for hidden in [&[][..], &[5, 6, 11, 12, 17], &[4, 5, 6, 7, 10, 11, 12, 13, 16, 17]] {
+            assert_eq!(matched(hidden, 16), 16, "hidden {hidden:?}");
+        }
+    }
+
+    /// Seen in full, or with a clear end, it corrects a wrong count.
+    #[test]
+    fn a_clear_vertical_sync_corrects_the_count() {
+        for wrong in [15, 17, 278, 100] {
+            assert_eq!(matched(&[], wrong), 16);
+        }
+        assert_eq!(matched(&[0, 1, 2, 3], 278), 16);
     }
 }
 

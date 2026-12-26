@@ -103,12 +103,37 @@ pub struct Transmitter {
     drift: f64,
     wander_hz: f64,
     wander_period: f64,
+    /// `carrier_noise` as sinusoids: (rad/s, phase, amplitude in Hz).
+    carrier_tones: Vec<(f64, f64, f64)>,
+    /// Transmitter samples between carrier offset evaluations.
+    carrier_step: usize,
     pre: Option<Cascade>,
     nl2: f64,
     nl3: f64,
     sync_ire: f64,
     span_ire: f64,
     w_blank: f64,
+}
+
+/// Bands of random carrier movement as sums of sinusoids at random
+/// frequencies inside each band, so that it is a function of time alone.
+fn carrier_tones(bands: &[(f64, f64, f64)], seed: u64) -> Vec<(f64, f64, f64)> {
+    const PER_BAND: usize = 16;
+    let mut h = crate::dsp::mix_seed(&[seed, 0xCA44]);
+    let mut uni = || {
+        h = crate::dsp::splitmix(h);
+        crate::dsp::unit_from(h)
+    };
+    let mut out = Vec::with_capacity(bands.len() * PER_BAND);
+    for &(lo, hi, rms) in bands {
+        for k in 0..PER_BAND {
+            // One per slice of the band, so that none stays empty.
+            let f = lo + (hi - lo) * (k as f64 + uni()) / PER_BAND as f64;
+            let a = rms * (2.0 / PER_BAND as f64).sqrt();
+            out.push((std::f64::consts::TAU * f, std::f64::consts::TAU * uni(), a));
+        }
+    }
+    out
 }
 
 impl Transmitter {
@@ -147,6 +172,12 @@ impl Transmitter {
             drift: cfg.vtx.drift_hz_per_s,
             wander_hz: cfg.vtx.wander_hz,
             wander_period: cfg.vtx.wander_period_s.max(1e-3),
+            carrier_tones: carrier_tones(&cfg.vtx.carrier_noise, cfg.seed),
+            // At least 24 points per period: 1 % error at most between them.
+            carrier_step: match cfg.vtx.carrier_noise.iter().map(|b| b.1).fold(0.0, f64::max) {
+                top if top > 0.0 => ((BUS_HZ / (24.0 * top)) as usize).clamp(1, 512),
+                _ => 4096,
+            },
             pre,
             nl2: cfg.vtx.nonlinearity,
             nl3: cfg.vtx.nonlinearity3,
@@ -193,9 +224,39 @@ impl Transmitter {
     /// Carrier offset (error, drift, wander) at transmitter time `t`.
     #[inline]
     pub fn carrier_hz(&self, t: f64) -> f64 {
-        self.err_hz
-            + self.drift * t
-            + self.wander_hz * (std::f64::consts::TAU * t / self.wander_period).sin()
+        self.slow_carrier_hz(t) + self.carrier_tones.iter().map(|&(w, ph, a)| a * (w * t + ph).sin()).sum::<f64>()
+    }
+
+    fn slow_carrier_hz(&self, t: f64) -> f64 {
+        self.err_hz + self.drift * t + self.wander_hz * (std::f64::consts::TAU * t / self.wander_period).sin()
+    }
+
+    /// `carrier_hz` at `n` transmitter samples from `k0`, `step` apart. The
+    /// tones turn from one to the next instead of a sine for each.
+    fn carrier_nodes(&self, k0: u64, step: usize, n: usize) -> Vec<f64> {
+        let t0 = k0 as f64 / BUS_HZ;
+        // Per tone: sine and cosine parts, and the turn of one step.
+        let mut tones: Vec<[f64; 4]> = self
+            .carrier_tones
+            .iter()
+            .map(|&(w, ph, a)| {
+                let (s, c) = (w * t0 + ph).sin_cos();
+                let (ds, dc) = (w * step as f64 / BUS_HZ).sin_cos();
+                [a * s, a * c, ds, dc]
+            })
+            .collect();
+        (0..n)
+            .map(|j| {
+                let mut sum = 0.0;
+                for q in tones.iter_mut() {
+                    let [s, c, ds, dc] = *q;
+                    sum += s;
+                    q[0] = s * dc + c * ds;
+                    q[1] = c * dc - s * ds;
+                }
+                sum + self.slow_carrier_hz((k0 + (j * step) as u64) as f64 / BUS_HZ)
+            })
+            .collect()
     }
 
     /// Frequency of the blanking level at time 0 (relative to the channel).
@@ -332,23 +393,25 @@ impl Transmitter {
                     st.step(v);
                 }
             }
-            // Carrier offset changes slowly: evaluate it every 4096
+            // Carrier offset changes slowly: evaluate it every few
             // samples and interpolate.
-            let n = out.len();
+            let step = this.carrier_step;
             let k_first = a + i0 as u64;
-            let car = |j: usize| this.carrier_hz((k_first + j as u64) as f64 / BUS_HZ);
+            // The last segment runs past the unit: same slope, whole step.
+            let nodes = this.carrier_nodes(k_first, step, out.len().div_ceil(step) + 1);
+            let car = |j: usize| nodes[j / step];
             let mut seg_c0 = car(0);
-            let mut seg_c1 = car(4096.min(n));
+            let mut seg_c1 = car(step);
             for (j, o) in out.iter_mut().enumerate() {
-                if j % 4096 == 0 && j > 0 {
+                if j % step == 0 && j > 0 {
                     seg_c0 = seg_c1;
-                    seg_c1 = car((j + 4096).min(n));
+                    seg_c1 = car(j + step);
                 }
                 let mut v = video[warm + i0 + j];
                 if let Some(st) = st.as_mut() {
                     v = st.step(v);
                 }
-                let f = (j % 4096) as f64 / 4096.0;
+                let f = (j % step) as f64 / step as f64;
                 let c = seg_c0 + (seg_c1 - seg_c0) * f;
                 *o = ((this.video_freq_hz(v as f64) + c) * (1.0 / BUS_HZ)) as f32;
             }
@@ -459,6 +522,31 @@ mod tests {
         assert!((b1.phase_at(p) - b1.phase[1234]).abs() < 1e-12);
         let mid = b1.phase_at(p + 0.5);
         assert!(mid > b1.phase[1234].min(b1.phase[1235]) - 0.1);
+    }
+
+    #[test]
+    fn carrier_noise_has_its_size_and_survives_interpolation() {
+        let mut cfg = SimConfig {
+            picture: PictureConfig::Flat { y: 0.0, u: 0.0, v: 0.0 },
+            ..Default::default()
+        };
+        cfg.cvbs.setup = Some(false);
+        let mut quiet = Transmitter::new(&cfg).unwrap();
+        cfg.vtx.carrier_noise = vec![(100.0, 5e3, 4e3), (250e3, 300e3, 3e3)];
+        let mut moving = Transmitter::new(&cfg).unwrap();
+        let (a, n) = (100_000u64, 1_600_000u64);
+        let (q, m) = (quiet.block(a, a + n, 0.0).unwrap(), moving.block(a, a + n, 0.0).unwrap());
+        let (mut power, mut error) = (0.0, 0.0);
+        for i in (0..n as usize).step_by(7) {
+            let got = (m.freq[i] - q.freq[i]) as f64 * BUS_HZ;
+            let want = moving.carrier_hz((a + i as u64) as f64 / BUS_HZ);
+            power += got * got;
+            error += (got - want).powi(2);
+        }
+        let count = (n as f64 / 7.0).ceil();
+        let (rms, error) = ((power / count).sqrt(), (error / count).sqrt());
+        assert!((rms - 5e3).abs() < 700.0, "{rms}");
+        assert!(error < 100.0, "{error}");
     }
 
     #[test]
