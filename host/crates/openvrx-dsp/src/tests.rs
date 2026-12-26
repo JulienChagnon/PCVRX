@@ -650,6 +650,50 @@ fn a_second_camera_brings_its_own_line_rate() {
     assert!(new.0 < 1.5 * same.0 + 0.01, "{new:?} us, {same:?} at the same rate");
 }
 
+/// Share of the lines due that are in place, 40 to 140 ms after a camera of
+/// the standard `to` took over at C/N `cn`, `gap` seconds of noise after one
+/// of the standard `from` had gone.
+fn lines_of_the_other_standard(from: VideoStandard, to: VideoStandard, gap: f64, cn: f64) -> f64 {
+    let spec = |standard, cn, start_us| SigSpec { standard, cn_db: Some(cn), rms_adc: 60.0, start_us, ..SigSpec::default() };
+    let first = spec(from, 18.0, 30.0);
+    let mut r = run(first.clone(), cfg_for(&first), secs(&first, 0.3), 4096);
+    let mut begin = secs(&first, 0.3);
+    if gap > 0.0 {
+        r.gen = SigGen::new(spec(from, -30.0, 30.0));
+        feed(&mut r, secs(&first, gap), 4096);
+        begin += secs(&first, gap);
+    }
+    r.gen = SigGen::new(spec(to, cn, 47.0));
+    feed(&mut r, secs(&first, 0.15), 4096);
+    let us = 1e6 / r.gen.sample_rate();
+    let mut good = 0;
+    for l in &r.lines {
+        let mut l = l.clone();
+        l.src_position -= begin as f64;
+        let t = nearest(&r, &l);
+        let ms = l.src_position * us / 1e3;
+        good += ((40.0..140.0).contains(&ms)
+            && l.standard == to
+            && l.frame_line == t.frame_line
+            && (l.src_position - t.h0).abs() * us < 0.3) as usize;
+    }
+    good as f64 / (0.1 * to.params().line_hz)
+}
+
+/// The pulses of the other standard walk past the flywheel, and one that
+/// passes through the gate looks like a found line: the picture rolled for
+/// up to half a second before the length of the fields gave it away.
+#[test]
+fn a_camera_of_the_other_standard_is_found_at_once() {
+    use VideoStandard::{Ntsc, Pal};
+    let runs = [(Ntsc, Pal, 0.0, 14.0), (Ntsc, Pal, 0.05, 14.0), (Pal, Ntsc, 0.0, 14.0), (Pal, Ntsc, 0.05, 14.0), (Ntsc, Pal, 0.05, 8.0)];
+    for (c, h) in runs.map(|c| (c, std::thread::spawn(move || lines_of_the_other_standard(c.0, c.1, c.2, c.3)))) {
+        let share = h.join().unwrap();
+        println!("{:?} after {:?}, gap {} s, C/N {}: {:.0} % of the lines in place", c.1, c.0, c.2, c.3, 100.0 * share);
+        assert!(share > 0.95, "{c:?}: {share:.2}");
+    }
+}
+
 /// Line-start error against the camera's true line start, over every
 /// emitted line after `from` (coasted lines included: they are shown too):
 /// RMS about the mean in us, and the share of FLYWHEEL lines.

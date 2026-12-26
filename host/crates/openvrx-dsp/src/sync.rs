@@ -157,6 +157,21 @@ fn moved_to(hist: &VecDeque<(Option<f64>, bool)>, (few, votes): (usize, usize), 
     (hi - lo < spread).then_some(newest)
 }
 
+/// Whether the off-grid pulses of `hist` (as in `moved_to`) walk by `walk`
+/// per line of length `p`: those of a camera whose lines are that much
+/// longer. They never stay in one place long enough to have moved there, and
+/// now and then one passes through the gate and looks like a found line.
+fn walks(hist: &VecDeque<(Option<f64>, bool)>, votes: usize, walk: f64, p: f64, spread: f64) -> bool {
+    let Some(newest) = hist.back().and_then(|h| h.0) else { return false };
+    let fits = |&(k, h): &(usize, &(Option<f64>, bool))| {
+        h.0.is_some_and(|x| {
+            let d = (x - (newest - walk * k as f64)) / p;
+            (d - d.round()).abs() * p < 0.5 * spread
+        })
+    };
+    hist.iter().rev().enumerate().filter(fits).count() >= votes
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Slots {
     line: u64,
@@ -1305,6 +1320,12 @@ impl Tbc {
             self.slots.clear();
             self.last_vsync = None;
         }
+        if self.std.is_some_and(|s| s != std) {
+            // Another camera: what the last one taught is of no use.
+            self.long_p = LongPeriod::default();
+            self.sway_blank = Sway::default();
+            self.sway_tip = Sway::default();
+        }
         if self.std != Some(std) {
             self.field_known = false;
             self.slots.clear();
@@ -1650,6 +1671,19 @@ impl Tbc {
         });
         if let Some(jt) = self.t_jump.take() {
             jump_to = Some(jt);
+        }
+        // A camera of the other standard: only a search changes that. It
+        // measures the levels anew as well, so that a line which passes for a
+        // found one does not end it.
+        if jump_to.is_none() && !self.searching && self.std_override.is_none() {
+            let there = |&s: &VideoStandard| {
+                s != std && walks(&self.relock_hist, votes, self.nominal_period(s) - self.p, self.p, self.us(0.5))
+            };
+            if VideoStandard::ALL.iter().any(there) {
+                self.relock_hist.clear();
+                self.relevel = true;
+                self.searching = true;
+            }
         }
         let mut relock = std::mem::take(&mut self.relock_flag);
         let mut line_end = self.t;
