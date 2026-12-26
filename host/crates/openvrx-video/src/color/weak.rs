@@ -76,6 +76,8 @@ const DRIFT: f32 = 0.005;
 /// Phase turned by echoes: variance (rad^2) and how fast it forgets (s).
 const ECHO: f64 = 0.06;
 const ECHO_S: f64 = 0.02;
+/// Frequency error (Hz) that is too much for the slow phase to be of use.
+const DRIFT_HZ: f64 = 10.0;
 /// A line this far (dB) below the usual C/N is in a dip, and the least
 /// variance (rad^2) of the echoes' phase there.
 const DIP_DB: f64 = 12.0;
@@ -139,6 +141,13 @@ struct Reference {
     turn: [f64; 2],
     turn_abs: f64,
     groups: u32,
+    /// The last group against the phase, the mean turn from one group to the
+    /// next (about 100 of them) and its largest possible size: what is left
+    /// of the frequency error. Groups for which that has been too much.
+    before: [f64; 2],
+    drift: [f64; 2],
+    drift_abs: f64,
+    drifting: u32,
     /// Mean power of a burst reading, noise included.
     power: f64,
     /// Mean in-phase burst and the power of what is left per line.
@@ -173,6 +182,10 @@ impl Reference {
             turn: [0.0; 2],
             turn_abs: 0.0,
             groups: 0,
+            before: [0.0; 2],
+            drift: [0.0; 2],
+            drift_abs: 0.0,
+            drifting: 0,
             power: 0.0,
             amp: 0.0,
             noise: 0.0,
@@ -298,6 +311,8 @@ impl Reference {
                 self.amp = m[0].hypot(m[1]);
                 self.noise = self.power;
                 self.seen = [0.0; 3];
+                self.before = [0.0; 2];
+                (self.drift, self.drift_abs, self.drifting) = ([0.0; 2], 0.0, 0);
             }
             return;
         }
@@ -314,6 +329,37 @@ impl Reference {
         self.p[2] -= k1 * self.p[1];
         self.p[1] *= 1.0 - k0;
         self.p[0] *= 1.0 - k0;
+        self.watch(a, b, k0 * e, (1.0 / (g * GROUP as f64)).min(1.0));
+    }
+
+    /// Looks for a wrong frequency: a lock made in noise, or another camera
+    /// after the first. The phase of the echoes then follows the steady turn,
+    /// a little behind, so the bursts look right and the hue was wrong for
+    /// good. `a`, `b`: the group against the phase as it was before `moved`,
+    /// `share`: how much of it was received. Echoes turn the bursts to and
+    /// fro, which leaves nothing over a hundred groups.
+    fn watch(&mut self, a: f64, b: f64, moved: f64, share: f64) {
+        let (s, c) = moved.sin_cos();
+        let v = [share * (a * c + b * s), share * (b * c - a * s)];
+        let last = std::mem::replace(&mut self.before, v);
+        // (Against the group as it came, so what the phase moved is no turn.)
+        let now = [share * a, share * b];
+        self.drift[0] = 0.99 * self.drift[0] + now[0] * last[0] + now[1] * last[1];
+        self.drift[1] = 0.99 * self.drift[1] + now[1] * last[0] - now[0] * last[1];
+        self.drift_abs = 0.99 * self.drift_abs + now[0].hypot(now[1]) * last[0].hypot(last[1]);
+        let steady = self.drift[0].hypot(self.drift[1]) > 0.5 * self.drift_abs;
+        let off = self.drift[1].atan2(self.drift[0]) / (GROUP as f64 * LINE_S);
+        self.drifting = if steady && off.abs() > TAU * DRIFT_HZ { self.drifting + 1 } else { 0 };
+        if self.drifting >= 100 {
+            // As after a new lock, from the phase the bursts have now.
+            self.freq = (self.freq + off).clamp(-3200.0, 3200.0);
+            self.phase = self.now();
+            self.p = [1.0, 0.0, (TAU * 25.0).powi(2)];
+            self.echo = 0.0;
+            self.echo_var = ECHO;
+            self.groups = 0;
+            (self.drift, self.drift_abs, self.drifting) = ([0.0; 2], 0.0, 0);
+        }
     }
 
     /// Mean burst in standard deviations of that mean. The lock has to prove
@@ -960,6 +1006,44 @@ mod tests {
         let rms = |x: &[f64]| (x.iter().sum::<f64>() / x.len() as f64).sqrt();
         println!("phase error: {:.1} degrees rms, {:.1} without the echo part", rms(&worst), rms(&slow));
         assert!(rms(&worst) < 0.6 * rms(&slow), "{} {}", rms(&worst), rms(&slow));
+    }
+
+    /// Another camera, or the same one switched on again, is up to 100 Hz off
+    /// the frequency the reference has. The echo part followed that turn a
+    /// little behind, which kept the reference trusted and the hue wrong.
+    #[test]
+    fn reference_does_not_stay_on_a_wrong_frequency() {
+        let mut worst = 0;
+        for (k, (gap, hz, turn)) in [0.0, 0.1, 2.0, 5.0]
+            .into_iter()
+            .flat_map(|g| [40.0, 100.0, -100.0].map(|f| (g, f)))
+            .flat_map(|(g, f)| [40.0f64, 90.0, 140.0, 180.0].map(|p| (g, f, p)))
+            .enumerate()
+        {
+            let (mut r, mut t, mut noise) = (Reference::new(), 10.0, Noise(100 + k as u64));
+            feed(&mut r, &mut t, 30_000, 0.068, 0.1, &mut noise);
+            for _ in 0..(gap / LINE) as usize {
+                let e = noise.pair(20.0);
+                r.line(t, [(0.068 * e[0]) as f32, (0.068 * e[1]) as f32], 0.1);
+                t += LINE;
+            }
+            let begin = t;
+            let mut wrong = 0;
+            for _ in 0..60 {
+                let mut off = 0.0;
+                for _ in 0..262 {
+                    let p = TAU * (330.0 * t + hz * (t - begin)) + 1.0 + turn.to_radians();
+                    let e = noise.pair(0.2);
+                    r.line(t, [(0.068 * (p.cos() + e[0])) as f32, (0.068 * (p.sin() + e[1])) as f32], 10.0);
+                    t += LINE;
+                    off += if r.trust() > TRUST.0 as f64 { wrap_pi(r.now() - p).to_degrees() / 262.0 } else { 0.0 };
+                }
+                wrong += (off.abs() > 12.0) as u32;
+            }
+            worst = worst.max(wrong);
+        }
+        println!("hue wrong for up to {worst} fields of 60");
+        assert!(worst < 20, "hue wrong for {worst} of 60 fields");
     }
 
     #[test]
