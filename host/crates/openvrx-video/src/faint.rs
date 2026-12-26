@@ -21,11 +21,11 @@ const REACH: usize = 8;
 const WIDTH: f32 = 3.5;
 /// Strength of colour (1 = full scale) up to which it counts as faint, and
 /// from which it is the filter's alone.
-const FAINT: (f32, f32) = (11.0 / 255.0, 19.0 / 255.0);
+const FAINT: (f32, f32) = (16.0 / 255.0, 26.0 / 255.0);
 /// Share of the faintest colour that is shown, and the strengths between
 /// which the share rises to all of it.
-const LEAST: f32 = 0.25;
-const FULL: (f32, f32) = (6.0 / 255.0, 20.0 / 255.0);
+const LEAST: f32 = 0.15;
+const FULL: (f32, f32) = (8.0 / 255.0, 26.0 / 255.0);
 /// C/N (dB) at which this is fully on, and off.
 const WEAK: (f32, f32) = (11.0, 17.0);
 /// Fields over which the C/N is averaged: a fade lasts a few fields, and the
@@ -202,7 +202,7 @@ mod tests {
         assert!(step(&cut) > 4.9 * L && step(&o) < 0.2 * L, "{} {}", step(&cut) / L, step(&o) / L);
         for x in [60, 150, 240] {
             let (is, was) = (o.u[40 * 300 + x], tint(x, 0));
-            assert!(is > 0.2 * was && is < 0.6 * was, "at {x}: {} of {}", is / L, was / L);
+            assert!(is > 0.1 * was && is < 0.4 * was, "at {x}: {} of {}", is / L, was / L);
         }
         assert_eq!(o.y, cut.y);
     }
