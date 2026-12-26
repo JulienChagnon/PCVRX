@@ -664,6 +664,7 @@ struct ViewPlugin {
     /// How to publish the field the plugin works on (Some while it does).
     waiting: Option<RowUpdate>,
     failure_logged: bool,
+    faint: openvrx_video::faint::FaintColour,
 }
 
 impl ViewPlugin {
@@ -686,6 +687,7 @@ impl ViewPlugin {
                 return true;
             }
             Finished::Filtered { out, conf, field } => {
+                self.faint.soften(out, field);
                 openvrx_video::unsure::show_unsure(out, field, conf, dense);
                 &*out
             }
@@ -708,6 +710,7 @@ impl ViewPlugin {
                         applied: None,
                         waiting: None,
                         failure_logged: false,
+                        faint: Default::default(),
                     });
                 }
             },
