@@ -389,6 +389,9 @@ impl Fx2Stream {
     /// Starts capture with its own block channel of `cfg.transfers * 4`
     /// blocks (get it with [`Fx2Stream::blocks`]).
     pub fn start<P: StreamPort>(port: P, cfg: StreamConfig) -> Result<Fx2Stream> {
+        // Validate before sizing the channels: `cfg.transfers * 4` must not
+        // run on an unvalidated config.
+        cfg.validate()?;
         let (sink, rx) = block_channel(cfg.transfers * 4);
         let mut s = Self::start_with_sink(port, cfg, sink)?;
         s.blocks = Some(rx);
@@ -589,7 +592,7 @@ impl<P: StreamPort> Engine<P> {
                     if self.sleep_or_stop(Duration::from_millis(backoff)) {
                         break;
                     }
-                    backoff = (backoff * 2).min(self.cfg.reconnect_max_ms);
+                    backoff = backoff.saturating_mul(2).min(self.cfg.reconnect_max_ms);
                     continue;
                 }
             };
@@ -756,7 +759,7 @@ impl<P: StreamPort> Engine<P> {
             }
             let Some(c) = link.bulk.wait_complete(Duration::from_millis(100)) else {
                 let now = now_ns();
-                if !no_data_reported && now - last_ns > self.cfg.no_data_ms * 1_000_000 {
+                if !no_data_reported && now - last_ns > self.cfg.no_data_ms.saturating_mul(1_000_000) {
                     no_data_reported = true;
                     self.emit(StreamEvent::NoData {
                         since_ns: last_ns,
